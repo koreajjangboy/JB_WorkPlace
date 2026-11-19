@@ -6,7 +6,7 @@ import { relativeTime, usd } from "../format";
 
 const COLUMNS: { key: string; title: string; statuses: Task["status"][]; tone: string }[] = [
   { key: "todo", title: "할 일", statuses: ["todo"], tone: "text-zinc-600 dark:text-zinc-300" },
-  { key: "running", title: "실행 중", statuses: ["running"], tone: "text-blue-700 dark:text-blue-400" },
+  { key: "running", title: "실행 중 · 대기", statuses: ["running", "queued"], tone: "text-blue-700 dark:text-blue-400" },
   { key: "review", title: "리뷰 · 실패", statuses: ["review", "failed"], tone: "text-amber-700 dark:text-amber-400" },
   { key: "done", title: "완료", statuses: ["done"], tone: "text-green-700 dark:text-green-400" },
 ];
@@ -78,6 +78,8 @@ function Card({ t, onChanged, showProject = true }: { t: Task; onChanged?: () =>
   const accent =
     t.status === "running"
       ? "border-l-blue-500"
+      : t.status === "queued"
+        ? "border-l-blue-200 dark:border-l-blue-900"
       : t.status === "failed"
         ? "border-l-red-500"
         : t.status === "review"

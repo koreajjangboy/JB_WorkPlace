@@ -9,6 +9,7 @@ import TaskBoard from "./TaskBoard";
 const FILTERS: [string, string][] = [
   ["", "전체"],
   ["running", "실행 중"],
+  ["queued", "대기 중"],
   ["review", "리뷰"],
   ["failed", "실패"],
   ["todo", "할 일"],

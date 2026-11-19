@@ -163,11 +163,18 @@ def _build_args(exe: str, task: Task, resume: str | None, budget: float, project
 # ---------------------------------------------------------------- 시작 / 중단
 
 
+def queued_count(db: Session) -> int:
+    return db.exec(select(func.count()).select_from(Run).where(Run.status == "queued")).one()
+
+
 def start_run(task_id: int, prompt: str | None = None) -> Run:
-    """작업을 실행한다. prompt가 없으면 작업의 원래 지시를 쓴다 (첫 실행)."""
+    """작업을 실행한다. prompt가 없으면 작업의 원래 지시를 쓴다 (첫 실행).
+
+    동시 실행 한도가 차 있으면 거부하지 않고 대기열에 넣는다 (Run.status = "queued").
+    앞 실행이 끝나면 먼저 넣은 순서대로 자동으로 시작된다.
+    """
     settings = get_settings()
-    exe = settings.resolved_claude_exe
-    if not exe:
+    if not settings.resolved_claude_exe:
         raise RunnerError("claude 실행 파일을 찾지 못했습니다. backend/.env 의 CLAUDE_EXE 를 설정하세요.", 503)
 
     with _lock:
@@ -180,77 +187,158 @@ def start_run(task_id: int, prompt: str | None = None) -> Run:
                 raise RunnerError("프로젝트 폴더가 없습니다. [다시 스캔] 후 확인하세요.", 409)
             if task.status == "running":
                 raise RunnerError("이 작업은 이미 실행 중입니다", 409)
-            if running_count(db) >= settings.runner_max_concurrent:
-                raise RunnerError(
-                    f"동시에 {settings.runner_max_concurrent}개까지만 실행할 수 있습니다. 실행 중인 작업이 끝난 뒤 다시 시도하세요.",
-                    409,
-                )
+            if task.status == "queued":
+                raise RunnerError("이 작업은 이미 실행 대기 중입니다", 409)
             resume = task.session_id
             text = (prompt or "").strip() or (task.prompt if resume is None else "")
             if not text:
                 raise RunnerError("지시 내용을 입력하세요")
 
-            if task.baseline is None and is_repo(project.path):
-                # 첫 실행 직전의 변경 상태를 기록해 두고, 나중에 이 작업이 바꾼 파일만 가려낸다.
-                try:
-                    task.baseline = snapshot(project.path)
-                except GitError as exc:
-                    log.info("변경 추적 기준을 만들지 못함 (task %s): %s", task.id, exc)
-
-            budget, minutes = effective_limits(task)
-            run = Run(
-                task_id=task.id,
-                prompt=text,
-                status="running",
-                started_at=_now(),
-                resumed_from=resume,
-                max_budget_usd=budget,
-                max_minutes=minutes,
-            )
-            task.status = "running"
+            # 대기열에 이미 기다리는 실행이 있으면 새 실행도 그 뒤에 선다 (순서를 지킨다).
+            wait = running_count(db) >= settings.runner_max_concurrent or queued_count(db) > 0
+            run = Run(task_id=task.id, prompt=text, status="queued", started_at=_now())
+            task.status = "queued"
             task.updated_at = _now()
             db.add(run)
             db.add(task)
             db.commit()
             db.refresh(run)
-            db.refresh(task)
-            run_id, cwd = run.id, project.path
-            project_names = list(db.exec(
-                select(Project.name).where(Project.exists == True, Project.hidden == False)  # noqa: E712
-            ).all())
-            args = _build_args(exe, task, resume, budget, project_names)
+            run_id = run.id
 
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        try:
-            proc = subprocess.Popen(
-                args,
-                cwd=cwd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=flags,
-            )
-        except OSError as exc:
-            _finish(run_id, status="failed", error=f"claude 실행 실패: {exc}", stop_reason="error")
-            raise RunnerError(f"claude 실행 실패: {exc}", 500) from exc
+        if wait:
+            log.info("실행 대기열에 넣음: run %s (task %s)", run_id, task_id)
+        else:
+            try:
+                _launch(run_id)
+            except RunnerError as exc:
+                with Session(engine) as db:
+                    if (row := db.get(Run, run_id)) and row.status == "queued":
+                        _finish(run_id, status="failed", error=str(exc), stop_reason="error")
+                raise
 
-        _procs[run_id] = proc
-        with Session(engine) as db:
-            row = db.get(Run, run_id)
-            row.pid = proc.pid
-            db.add(row)
-            db.commit()
-            db.refresh(row)
-            result = row
+    if wait:
+        _start_queued()  # 한도가 그사이 비었을 수 있다
+    with Session(engine) as db:
+        return db.get(Run, run_id)
+
+
+def cancel_queued(run_id: int) -> bool:
+    """대기 중인 실행을 취소한다. 작업은 실행 전 상태로 돌아간다."""
+    with _lock, Session(engine) as db:
+        run = db.get(Run, run_id)
+        if run is None or run.status != "queued":
+            return False
+        run.status = "stopped"
+        run.stop_reason = "stopped"
+        run.error = "대기를 취소했습니다"
+        run.ended_at = _now()
+        db.add(run)
+        task = db.get(Task, run.task_id)
+        if task:
+            task.status = _status_before_queue(db, task.id, run.id)
+            task.updated_at = _now()
+            db.add(task)
+        db.commit()
+        return True
+
+
+def _status_before_queue(db: Session, task_id: int, queued_run_id: int) -> str:
+    prev = db.exec(
+        select(Run).where(Run.task_id == task_id, Run.id != queued_run_id, Run.error != "대기를 취소했습니다")
+        .order_by(Run.id.desc()).limit(1)
+    ).first()
+    if prev is None:
+        return "todo"
+    return "review" if prev.status == "succeeded" else "failed"
+
+
+def _start_queued() -> None:
+    """빈 자리만큼 대기 중인 실행을 먼저 넣은 순서대로 시작한다."""
+    settings = get_settings()
+    while True:
+        with _lock:
+            with Session(engine) as db:
+                if running_count(db) >= settings.runner_max_concurrent:
+                    return
+                next_id = db.exec(select(Run.id).where(Run.status == "queued").order_by(Run.id).limit(1)).first()
+            if next_id is None:
+                return
+            try:
+                _launch(next_id)
+            except Exception as exc:  # 한 건이 실패해도 다음 대기 실행은 시작한다
+                log.warning("대기 실행 시작 실패 (run %s): %s", next_id, exc)
+                with Session(engine) as db:
+                    if (row := db.get(Run, next_id)) and row.status == "queued":
+                        _finish(next_id, status="failed", error=str(exc), stop_reason="error")
+
+
+def _launch(run_id: int) -> None:
+    """대기 중인 실행을 실제로 시작한다. 호출하는 쪽이 _lock 을 잡고 있어야 한다."""
+    exe = get_settings().resolved_claude_exe
+    with Session(engine) as db:
+        run = db.get(Run, run_id)
+        task = db.get(Task, run.task_id)
+        project = db.get(Project, task.project_id)
+        if not exe:
+            raise RunnerError("claude 실행 파일을 찾지 못했습니다. backend/.env 의 CLAUDE_EXE 를 설정하세요.", 503)
+        if project is None or not project.exists or not Path(project.path).is_dir():
+            raise RunnerError("프로젝트 폴더가 없습니다. [다시 스캔] 후 확인하세요.", 409)
+        resume = task.session_id
+
+        if task.baseline is None and is_repo(project.path):
+            # 첫 실행 직전의 변경 상태를 기록해 두고, 나중에 이 작업이 바꾼 파일만 가려낸다.
+            # (대기했다면 실제로 시작하는 지금 찍어야 앞 작업이 바꾼 파일이 섞이지 않는다)
+            try:
+                task.baseline = snapshot(project.path)
+            except GitError as exc:
+                log.info("변경 추적 기준을 만들지 못함 (task %s): %s", task.id, exc)
+
+        budget, minutes = effective_limits(task)
+        run.status = "running"
+        run.started_at = _now()
+        run.resumed_from = resume
+        run.max_budget_usd = budget
+        run.max_minutes = minutes
+        task.status = "running"
+        task.updated_at = _now()
+        db.add(run)
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        text, cwd = run.prompt, project.path
+        project_names = list(db.exec(
+            select(Project.name).where(Project.exists == True, Project.hidden == False)  # noqa: E712
+        ).all())
+        args = _build_args(exe, task, resume, budget, project_names)
+
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        _finish(run_id, status="failed", error=f"claude 실행 실패: {exc}", stop_reason="error")
+        raise RunnerError(f"claude 실행 실패: {exc}", 500) from exc
+
+    _procs[run_id] = proc
+    with Session(engine) as db:
+        row = db.get(Run, run_id)
+        row.pid = proc.pid
+        db.add(row)
+        db.commit()
 
     threading.Thread(
         target=_watch, args=(run_id, proc, text, budget, minutes), daemon=True, name=f"run-{run_id}"
     ).start()
-    return result
 
 
 def stop_run(run_id: int) -> bool:
@@ -491,6 +579,12 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
         proposals=extract_task_proposals(final_text),
     )
 
+    # 자리가 났으니 대기 중인 다음 실행을 시작한다.
+    try:
+        _start_queued()
+    except Exception:
+        log.exception("대기 실행 시작 실패")
+
     # 이번 실행의 세션 기록도 색인하도록 스캔을 한 번 돌린다.
     from .sync import run_scan
 
@@ -576,6 +670,8 @@ def recover_orphans() -> None:
         db.commit()
         if runs:
             log.warning("중단된 실행 %d개를 정리했습니다", len(runs))
+    # 서버가 꺼져 있는 동안 기다리던 실행은 그대로 대기열에 남아 있다. 이제 시작한다.
+    threading.Thread(target=_start_queued, daemon=True, name="start-queued").start()
 
 
 # ---------------------------------------------------------------- 사용 한도 지금 확인

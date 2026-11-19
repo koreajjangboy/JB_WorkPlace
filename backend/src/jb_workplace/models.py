@@ -64,7 +64,7 @@ class Task(SQLModel, table=True):
     project_id: int = Field(foreign_key="project.id", index=True)
     title: str
     prompt: str
-    status: str = Field(default="todo", index=True)  # todo | running | review | done | failed
+    status: str = Field(default="todo", index=True)  # todo | queued | running | review | done | failed
     session_id: str | None = None  # 다시 지시할 때 이어 갈 Claude 세션
     created_at: datetime = _ts()
     updated_at: datetime = _ts(index=True)
@@ -88,7 +88,7 @@ class Run(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     task_id: int = Field(foreign_key="task.id", index=True)
     prompt: str
-    status: str = Field(default="running", index=True)  # running | succeeded | failed | stopped
+    status: str = Field(default="running", index=True)  # queued | running | succeeded | failed | stopped
     session_id: str | None = None
     resumed_from: str | None = None  # --resume 로 이어 간 세션
     pid: int | None = None

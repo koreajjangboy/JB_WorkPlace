@@ -114,8 +114,8 @@ export type FolderList = { path: string | null; parent: string | null; folders: 
 
 // ---------------------------------------------------------------- M2: 작업 / 실행
 
-export type TaskStatus = "todo" | "running" | "review" | "done" | "failed";
-export type RunStatus = "running" | "succeeded" | "failed" | "stopped";
+export type TaskStatus = "todo" | "queued" | "running" | "review" | "done" | "failed";
+export type RunStatus = "queued" | "running" | "succeeded" | "failed" | "stopped";
 
 export type Run = {
   id: number;
@@ -203,6 +203,7 @@ export type RunnerStatus = {
   claude_found: boolean;
   claude_path: string | null;
   running: number;
+  queued: number;
   max_concurrent: number;
   max_minutes: number;
   max_budget_usd: number;
