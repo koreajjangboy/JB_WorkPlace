@@ -78,8 +78,10 @@ def permissions_hint(allowed: str, disallowed: str) -> str:
         "Rules match the start of each command: run one command per Bash call from the project root with the "
         "relative path as listed (e.g. `.venv/Scripts/python.exe -m pkg.mod`, not an absolute path). "
         "In chained commands (;, &&, |, $(...), heredocs) every part must be allowed on its own, so avoid "
-        "`export`, `cd`, pipes to grep/head and temp files made with cat; write helper scripts with the Write tool "
-        "instead. PYTHONIOENCODING=utf-8 and PYTHONUTF8=1 are already set. "
+        "`export`, pipes to grep/head/awk, for loops and temp files made with cat or heredocs; write helper scripts "
+        "with the Write tool instead. Do not redirect output to a file (`> file`, `2> file`, `tee`): a redirect is a "
+        "file write and gets the whole command denied. Let the output print, or make the script write its own files. "
+        "PYTHONIOENCODING=utf-8 and PYTHONUTF8=1 are already set. "
         "Earlier denial notices in this conversation applied to earlier runs only: if a command was denied before "
         "but matches the allowed list above, try it again now."
     )
