@@ -75,6 +75,11 @@ def permissions_hint(allowed: str, disallowed: str) -> str:
         "WorkPlace permissions for this run (current; they may have changed since earlier runs in this session). "
         f"Allowed without approval: {allowed or '(none)'}. Always denied: {disallowed or '(none)'}. "
         "Anything else is denied automatically because no one can approve prompts. "
+        "Rules match the start of each command: run one command per Bash call from the project root with the "
+        "relative path as listed (e.g. `.venv/Scripts/python.exe -m pkg.mod`, not an absolute path). "
+        "In chained commands (;, &&, |, $(...), heredocs) every part must be allowed on its own, so avoid "
+        "`export`, `cd`, pipes to grep/head and temp files made with cat; write helper scripts with the Write tool "
+        "instead. PYTHONIOENCODING=utf-8 and PYTHONUTF8=1 are already set. "
         "Earlier denial notices in this conversation applied to earlier runs only: if a command was denied before "
         "but matches the allowed list above, try it again now."
     )
@@ -340,6 +345,8 @@ def _launch(run_id: int) -> None:
             errors="replace",
             bufsize=1,
             creationflags=flags,
+            # 한글 출력이 깨지지 않게 (Claude가 export 를 앞에 붙이면 명령 전체가 거부된다)
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
         )
     except OSError as exc:
         _finish(run_id, status="failed", error=f"claude 실행 실패: {exc}", stop_reason="error")
