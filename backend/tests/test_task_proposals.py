@@ -26,3 +26,11 @@ def test_invalid_or_absent():
 def test_hint_lists_projects():
     hint = tasks_hint(["b", "A", "b"])
     assert hint.endswith('Registered projects: "A", "b".')
+
+
+def test_permissions_hint_lists_current_rules():
+    from jb_workplace.runner import permissions_hint
+
+    hint = permissions_hint("Read,Bash(git fetch*)", "Bash(git push*)")
+    assert "Bash(git fetch*)" in hint and "Bash(git push*)" in hint
+    assert "try it again" in hint

@@ -68,6 +68,18 @@ MAX_PROPOSALS = 30
 MAX_HINT_PROJECTS = 200
 
 
+def permissions_hint(allowed: str, disallowed: str) -> str:
+    """이번 실행의 권한. 이어 가는 세션에는 예전 거부 안내("이 세션 동안 계속 거부된다")가 남아 있어서,
+    허용 목록이 바뀐 뒤에도 Claude가 다시 시도하지 않는 일을 막는다."""
+    return (
+        "WorkPlace permissions for this run (current; they may have changed since earlier runs in this session). "
+        f"Allowed without approval: {allowed or '(none)'}. Always denied: {disallowed or '(none)'}. "
+        "Anything else is denied automatically because no one can approve prompts. "
+        "Earlier denial notices in this conversation applied to earlier runs only: if a command was denied before "
+        "but matches the allowed list above, try it again now."
+    )
+
+
 def tasks_hint(project_names: list[str]) -> str:
     names = sorted(set(project_names), key=str.lower)[:MAX_HINT_PROJECTS]
     return TASKS_HINT + (", ".join(json.dumps(n, ensure_ascii=False) for n in names) or "(none)") + "."
@@ -151,7 +163,11 @@ def _build_args(exe: str, task: Task, resume: str | None, budget: float, project
         "--disallowedTools", s.runner_disallowed_tools,
         "--max-budget-usd", f"{budget:g}",
         "--name", f"WorkPlace #{task.id}: {task.title}"[:120],
-        "--append-system-prompt", COMMIT_HINT + "\n\n" + tasks_hint(project_names),
+        "--append-system-prompt", "\n\n".join([
+            COMMIT_HINT,
+            permissions_hint(s.runner_allowed_tools, s.runner_disallowed_tools),
+            tasks_hint(project_names),
+        ]),
     ]
     if s.runner_model:
         args += ["--model", s.runner_model]
