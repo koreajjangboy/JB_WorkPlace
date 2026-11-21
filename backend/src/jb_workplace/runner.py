@@ -87,6 +87,17 @@ def permissions_hint(allowed: str, disallowed: str) -> str:
     )
 
 
+def resume_note(allowed: str, disallowed: str) -> str:
+    """이어서 실행할 때 지시 앞에 붙이는 권한 안내. 시스템 프롬프트의 안내만으로는
+    대화에 남은 예전 판단("rm 은 항상 거부된다")을 믿고 시도도 하지 않는 일이 있어서, 메시지에서 직접 알린다."""
+    return (
+        "[WorkPlace: permissions may have changed since your last turn. Current rules — "
+        f"allowed: {allowed or '(none)'}; always denied: {disallowed or '(none)'}. "
+        "Do not rely on what earlier turns said was denied: if a command you need matches the allowed list, "
+        "run it before saying it cannot be done.]"
+    )
+
+
 def tasks_hint(project_names: list[str]) -> str:
     names = sorted(set(project_names), key=str.lower)[:MAX_HINT_PROJECTS]
     return TASKS_HINT + (", ".join(json.dumps(n, ensure_ascii=False) for n in names) or "(none)") + "."
@@ -329,6 +340,9 @@ def _launch(run_id: int) -> None:
         db.commit()
         db.refresh(task)
         text, cwd = run.prompt, project.path
+        if resume:
+            s = get_settings()
+            text = resume_note(s.runner_allowed_tools, s.runner_disallowed_tools) + "\n\n" + text
         project_names = list(db.exec(
             select(Project.name).where(Project.exists == True, Project.hidden == False)  # noqa: E712
         ).all())

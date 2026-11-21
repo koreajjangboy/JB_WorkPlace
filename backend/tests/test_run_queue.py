@@ -109,3 +109,19 @@ def test_cancel_queued_restores_status_and_skips_it(env):
     _finish_running(engine)
     assert started[-1] == third.id
     assert _statuses(engine)[0] == ["review", "todo", "running"]
+
+
+def test_resumed_run_gets_current_permissions_in_prompt(env, monkeypatch):
+    engine, _ = env
+    sent: list[str] = []
+    monkeypatch.setattr(runner, "_watch", lambda run_id, proc, prompt, *a: sent.append(prompt))
+    with Session(engine) as db:
+        task = db.get(Task, 1)
+        task.session_id = "sess-1"
+        db.add(task)
+        db.commit()
+    run = runner.start_run(1, "지워 주세요")
+    assert sent[0].startswith("[WorkPlace: permissions")
+    assert sent[0].endswith("지워 주세요")
+    with Session(engine) as db:
+        assert db.get(Run, run.id).prompt == "지워 주세요"  # 화면에 보이는 지시는 그대로
