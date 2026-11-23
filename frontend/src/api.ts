@@ -135,9 +135,11 @@ export type Run = {
   cache_creation_tokens: number;
   cache_read_tokens: number;
   cost_usd: number | null;
-  stop_reason: "budget" | "timeout" | "stopped" | "error" | "restart" | null;
+  stop_reason: "budget" | "timeout" | "stopped" | "error" | "restart" | "usage_limit" | null;
   max_budget_usd: number | null;
   max_minutes: number | null;
+  // 이 시각 전에는 시작하지 않는다 (사용 한도가 초기화된 뒤 자동으로 이어 가는 실행)
+  not_before: string | null;
 };
 
 export type Limits = { max_budget_usd: number | null; max_minutes: number | null };
@@ -204,6 +206,8 @@ export type RunnerStatus = {
   claude_path: string | null;
   running: number;
   queued: number;
+  // 사용 한도가 초기화될 때까지 대기열이 멈춰 있으면 그 시각
+  paused_until: string | null;
   max_concurrent: number;
   max_minutes: number;
   max_budget_usd: number;

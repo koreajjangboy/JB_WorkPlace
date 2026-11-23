@@ -165,7 +165,7 @@ function RunView({ run, index, onChange }: { run: Run; index: number; onChange: 
         <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">실행 #{index + 1}</span>
         <StatusBadge status={live.status} />
         <span>{dateTime(live.started_at)}</span>
-        <span>· {isQueued ? "앞 실행이 끝나면 자동으로 시작합니다" : isRunning ? <Elapsed since={live.started_at} /> : duration(live.started_at, live.ended_at)}</span>
+        <span>· {isQueued ? (live.not_before ? `사용 한도가 초기화되면 ${new Date(live.not_before).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}에 자동으로 이어 갑니다` : "앞 실행이 끝나면 자동으로 시작합니다") : isRunning ? <Elapsed since={live.started_at} /> : duration(live.started_at, live.ended_at)}</span>
         {live.cost_usd != null && <span>· {usd(live.cost_usd)}</span>}
         {live.output_tokens > 0 && <span>· 출력 {tokens(live.output_tokens)} 토큰</span>}
         {live.resumed_from && <Badge>이전 세션 이어서</Badge>}
@@ -250,7 +250,7 @@ export default function TaskDetailPage() {
   const neverRun = task.runs.length === 0;
   const lastRun = task.runs[task.runs.length - 1];
   const canContinue =
-    !running && !!task.session_id && !!lastRun && ["budget", "timeout", "restart"].includes(lastRun.stop_reason ?? "");
+    !running && !!task.session_id && !!lastRun && ["budget", "timeout", "restart", "usage_limit"].includes(lastRun.stop_reason ?? "");
 
   async function run(prompt?: string) {
     setBusy(true);
@@ -385,7 +385,9 @@ export default function TaskDetailPage() {
               ? `비용 한도($${lastRun.max_budget_usd})에 도달해 멈췄습니다`
               : lastRun.stop_reason === "timeout"
                 ? `시간 한도(${lastRun.max_minutes}분)를 넘어 멈췄습니다`
-                : "서버가 다시 시작되어 멈췄습니다"}
+                : lastRun.stop_reason === "usage_limit"
+                  ? "Claude 사용 한도에 도달해 멈췄습니다 (자동으로 이어 가는 횟수를 다 썼거나 꺼져 있습니다)"
+                  : "서버가 다시 시작되어 멈췄습니다"}
           </div>
           <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">
             지금까지 바뀐 파일은 그대로 있고, 같은 Claude 세션을 이어서 실행합니다. 한도가 부족했다면 위의 "실행 한도"를 먼저 바꾸세요.

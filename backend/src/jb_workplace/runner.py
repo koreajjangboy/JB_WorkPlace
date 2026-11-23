@@ -15,7 +15,7 @@ import os
 import subprocess
 import threading
 from collections import deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -159,6 +159,11 @@ MAX_MINUTES_CAP = 480
 
 # 한도에 걸려 멈춘 뒤 [이어서 계속]을 누르면 보내는 지시
 CONTINUE_PROMPT = "이전 실행이 실행 한도(비용 또는 시간)에 걸려 중간에 멈췄습니다. 멈춘 지점부터 이어서 작업을 끝까지 계속해 주세요."
+# 사용 한도가 초기화된 뒤 자동으로 이어 갈 때 보내는 지시
+LIMIT_RESUME_PROMPT = "이전 실행이 Claude 사용 한도에 걸려 중간에 멈췄고, 이제 한도가 초기화되었습니다. 멈춘 지점부터 이어서 작업을 끝까지 계속해 주세요."
+LIMIT_RESUME_MARGIN = timedelta(minutes=2)  # 초기화 시각보다 조금 늦게 시작한다
+LIMIT_RESUME_FALLBACK = timedelta(minutes=30)  # 초기화 시각을 알 수 없을 때
+_LIMIT_TEXT = re.compile(r"hit your .{0,40}limit", re.IGNORECASE)
 
 
 def effective_limits(task: Task) -> tuple[float, int]:
@@ -273,7 +278,9 @@ def cancel_queued(run_id: int) -> bool:
             task.updated_at = _now()
             db.add(task)
         db.commit()
-        return True
+    # 사용 한도를 기다리던 실행을 취소했으면 대기열이 다시 움직일 수 있다.
+    _safe_start_queued()
+    return True
 
 
 def _status_before_queue(db: Session, task_id: int, queued_run_id: int) -> str:
@@ -286,15 +293,62 @@ def _status_before_queue(db: Session, task_id: int, queued_run_id: int) -> str:
     return "review" if prev.status == "succeeded" else "failed"
 
 
+def queue_paused_until(db: Session) -> datetime | None:
+    """사용 한도 때문에 대기열 전체가 멈춰 있으면 다시 시작할 시각. 아니면 None."""
+    until = db.exec(
+        select(func.max(Run.not_before)).where(Run.status == "queued", Run.not_before != None)  # noqa: E711
+    ).one()
+    if until is None:
+        return None
+    until = _aware(until)
+    return until if until > _now() else None
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+_resume_timer: threading.Timer | None = None
+
+
+def _wake_at(when: datetime) -> None:
+    """when 이 되면 대기열을 다시 확인한다. (호출하는 쪽이 _lock 을 잡고 있다)"""
+    global _resume_timer
+    if _resume_timer is not None:
+        _resume_timer.cancel()
+    delay = max(1.0, (when - _now()).total_seconds() + 1)
+    _resume_timer = threading.Timer(delay, _safe_start_queued)
+    _resume_timer.daemon = True
+    _resume_timer.start()
+
+
+def _safe_start_queued() -> None:
+    try:
+        _start_queued()
+    except Exception:
+        log.exception("대기 실행 시작 실패")
+
+
 def _start_queued() -> None:
-    """빈 자리만큼 대기 중인 실행을 먼저 넣은 순서대로 시작한다."""
+    """빈 자리만큼 대기 중인 실행을 먼저 넣은 순서대로 시작한다.
+
+    사용 한도가 초기화되기를 기다리는 실행(not_before)이 있으면 그 시각까지 아무것도 시작하지 않고,
+    시각이 되면 그 실행부터 시작한다.
+    """
     settings = get_settings()
     while True:
         with _lock:
             with Session(engine) as db:
                 if running_count(db) >= settings.runner_max_concurrent:
                     return
-                next_id = db.exec(select(Run.id).where(Run.status == "queued").order_by(Run.id).limit(1)).first()
+                paused = queue_paused_until(db)
+                if paused is not None:
+                    _wake_at(paused)
+                    return
+                next_id = db.exec(
+                    select(Run.id).where(Run.status == "queued")
+                    .order_by(Run.not_before.is_(None), Run.id).limit(1)
+                ).first()
             if next_id is None:
                 return
             try:
@@ -519,7 +573,10 @@ def _handle_line(run_id: int, line: str, writer: _EventWriter, state: dict[str, 
         return
 
     if mtype == "rate_limit_event":
-        _save_rate_limit(run_id, msg.get("rate_limit_info") or {})
+        info = msg.get("rate_limit_info") or {}
+        _save_rate_limit(run_id, info)
+        if info.get("status") == "rejected":
+            state["limit_info"] = info
     # task_summary 같은 나머지 메시지는 화면에 필요 없어 버린다.
 
 
@@ -548,6 +605,61 @@ def _save_rate_limit(run_id: int, info: dict[str, Any]) -> None:
             overage_status=info.get("overageStatus"),
         ))
         db.commit()
+
+
+def limit_reset_time(info: dict[str, Any] | None) -> tuple[datetime, str]:
+    """다 찬 사용 한도의 초기화 시각과 이름 ("5시간" / "7일"). 알 수 없으면 지금부터 30분 뒤."""
+    info = info or {}
+    windows = info.get("unifiedWindows") or {}
+    names = {"five_hour": "5시간", "seven_day": "7일"}
+    full = [
+        (at, names.get(key, key))
+        for key, w in windows.items()
+        if (w or {}).get("utilization") is not None and w["utilization"] >= 1 and (at := _epoch(w.get("resetsAt")))
+    ]
+    if full:
+        return max(full)  # 둘 다 찼으면 늦게 풀리는 쪽을 기다린다
+    if at := _epoch(info.get("resetsAt")):
+        return at, names.get(info.get("rateLimitType"), "사용")
+    return _now() + LIMIT_RESUME_FALLBACK, "사용"
+
+
+def _local_hm(at: datetime) -> str:
+    local = at.astimezone()
+    return local.strftime("%H:%M") if local.date() == datetime.now().astimezone().date() else local.strftime("%m/%d %H:%M")
+
+
+def schedule_limit_resume(run_id: int, resets_at: datetime) -> bool:
+    """사용 한도에 걸려 끝난 실행의 작업을, 한도가 초기화된 뒤 이어 가도록 대기열 맨 앞에 넣는다."""
+    s = get_settings()
+    if not s.runner_resume_after_limit:
+        return False
+    with _lock, Session(engine) as db:
+        run = db.get(Run, run_id)
+        task = db.get(Task, run.task_id)
+        if task is None or task.status in ("running", "queued"):
+            return False
+        # 연달아 사용 한도로 끝난 실행 수 (자동으로 이어 간 실행이 또 걸린 경우 포함)
+        streak = 0
+        for prev in db.exec(select(Run).where(Run.task_id == task.id).order_by(Run.id.desc())).all():
+            if prev.stop_reason != "usage_limit":
+                break
+            streak += 1
+        if streak > s.runner_limit_resume_max:
+            log.info("자동 재개 횟수를 넘어 멈춤 (task %s)", task.id)
+            return False
+        # 세션이 없으면 (첫 응답 전에 멈춤) 같은 지시로 처음부터 다시 시작한다.
+        prompt = LIMIT_RESUME_PROMPT if task.session_id else run.prompt
+        db.add(Run(
+            task_id=task.id, prompt=prompt, status="queued",
+            started_at=_now(), not_before=resets_at + LIMIT_RESUME_MARGIN,
+        ))
+        task.status = "queued"
+        task.updated_at = _now()
+        db.add(task)
+        db.commit()
+    log.info("사용 한도 초기화 뒤 자동 재개 예약 (task %s, %s)", run.task_id, resets_at)
+    return True
 
 
 def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minutes: int) -> None:
@@ -591,6 +703,7 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
     reason = _kill_reasons.pop(run_id, None)
     result = state.get("result")
     stop_reason: str | None = None
+    limit_resets_at: datetime | None = None
     if reason == "stopped":
         status, error, stop_reason = "stopped", "사용자가 중단했습니다", "stopped"
     elif reason == "timeout":
@@ -600,6 +713,12 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
         status, error, stop_reason = "failed", f"결과 없이 종료됐습니다 (종료 코드 {code}){': ' + tail if tail else ''}", "error"
     elif result.get("subtype") == "error_max_budget_usd" or result.get("terminal_reason") == "budget_exhausted":
         status, error, stop_reason = "failed", f"비용 한도(${budget:g})에 도달해 멈췄습니다. [이어서 계속]으로 이어 갈 수 있습니다.", "budget"
+    elif (state.get("limit_info") or _LIMIT_TEXT.search(str(result.get("result") or ""))) and (
+        result.get("is_error") or result.get("subtype") != "success"
+    ):
+        limit_resets_at, window = limit_reset_time(state.get("limit_info"))
+        status, stop_reason = "failed", "usage_limit"
+        error = f"Claude 사용 한도({window})에 도달해 멈췄습니다 ({_local_hm(limit_resets_at)} 초기화)."
     elif result.get("is_error") or result.get("subtype") != "success":
         status, error, stop_reason = "failed", f"{result.get('subtype')}: {str(result.get('result') or '')[:300]}", "error"
     else:
@@ -617,6 +736,12 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
         commit_message=extract_commit_message(final_text),
         proposals=extract_task_proposals(final_text),
     )
+    if stop_reason == "usage_limit" and limit_resets_at:
+        try:
+            if schedule_limit_resume(run_id, limit_resets_at):
+                writer.add("error", {"text": f"{_local_hm(limit_resets_at + LIMIT_RESUME_MARGIN)} 이후 자동으로 이어 갑니다.", "stop_reason": stop_reason})
+        except Exception:
+            log.exception("사용 한도 뒤 자동 재개 예약 실패 (run %s)", run_id)
 
     # 자리가 났으니 대기 중인 다음 실행을 시작한다.
     try:

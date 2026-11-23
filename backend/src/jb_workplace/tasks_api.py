@@ -24,6 +24,7 @@ from .runner import (
     RunnerError,
     make_title,
     cancel_queued,
+    queue_paused_until,
     queued_count,
     running_count,
     start_run,
@@ -57,6 +58,7 @@ class RunOut(BaseModel):
     stop_reason: str | None
     max_budget_usd: float | None
     max_minutes: int | None
+    not_before: datetime | None = None
 
 
 class TaskOut(BaseModel):
@@ -138,6 +140,7 @@ class RunnerStatus(BaseModel):
     running: int
     max_concurrent: int
     queued: int = 0
+    paused_until: datetime | None = None  # 사용 한도가 초기화될 때까지 대기열이 멈춰 있으면 그 시각
     max_minutes: int
     max_budget_usd: float
     model: str | None
@@ -204,6 +207,7 @@ def runner_status(db: Session = Depends(get_session)) -> RunnerStatus:
         claude_path=exe,
         running=running_count(db),
         queued=queued_count(db),
+        paused_until=queue_paused_until(db),
         max_concurrent=s.runner_max_concurrent,
         max_minutes=s.runner_max_minutes,
         max_budget_usd=s.runner_max_budget_usd,

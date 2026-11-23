@@ -96,7 +96,9 @@ class Run(SQLModel, table=True):
     ended_at: datetime | None = _ts(default=None)
     exit_code: int | None = None
     error: str | None = None
-    stop_reason: str | None = None  # budget | timeout | stopped | error | restart (성공이면 None)
+    stop_reason: str | None = None  # budget | timeout | stopped | error | restart | usage_limit (성공이면 None)
+    # 대기 중인 실행을 이 시각 전에는 시작하지 않는다 (사용 한도가 초기화된 뒤 자동으로 이어 가는 실행)
+    not_before: datetime | None = _ts(default=None)
     max_budget_usd: float | None = None  # 이 실행에 적용한 한도
     max_minutes: int | None = None
     model: str | None = None

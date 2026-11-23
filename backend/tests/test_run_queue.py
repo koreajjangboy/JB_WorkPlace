@@ -3,17 +3,27 @@
 실제 DB와 claude 를 쓰지 않는다. SQLite 메모리 DB와 가짜 프로세스로 바꿔서 돌린다.
 """
 
-from datetime import UTC, datetime
+import io
+import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import BigInteger
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from jb_workplace import runner
+
+REAL_WATCH = runner._watch  # 픽스처가 바꾸기 전의 진짜 _watch
 from jb_workplace.config import get_settings
 from jb_workplace.models import Project, Run, Task
+
+
+@compiles(BigInteger, "sqlite")
+def _bigint_sqlite(*_args, **_kw) -> str:
+    return "INTEGER"  # SQLite는 INTEGER 기본 키만 자동으로 번호를 매긴다
 
 
 @compiles(JSONB, "sqlite")
@@ -125,3 +135,84 @@ def test_resumed_run_gets_current_permissions_in_prompt(env, monkeypatch):
     assert sent[0].endswith("지워 주세요")
     with Session(engine) as db:
         assert db.get(Run, run.id).prompt == "지워 주세요"  # 화면에 보이는 지시는 그대로
+
+
+class LimitProc:
+    """사용 한도에 걸려 끝나는 claude 출력을 흉내 낸다."""
+
+    def __init__(self, resets_at: datetime):
+        epoch = int(resets_at.timestamp())
+        lines = [
+            {"type": "system", "subtype": "init", "session_id": "sess-limit", "model": "m", "tools": []},
+            {"type": "rate_limit_event", "rate_limit_info": {
+                "status": "rejected", "resetsAt": epoch, "rateLimitType": "five_hour",
+                "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": epoch},
+                                   "seven_day": {"utilization": 0.5, "resetsAt": epoch + 86400}}}},
+            {"type": "result", "subtype": "success", "is_error": True,
+             "result": "You've hit your 5-hour limit · resets 1:20pm (Asia/Seoul)", "total_cost_usd": 0.1, "usage": {}},
+        ]
+        self.stdin = io.StringIO()
+        self.stdout = iter(json.dumps(m) + "\n" for m in lines)
+        self.stderr = iter([])
+        self.pid = 1
+
+    def wait(self):
+        return 1
+
+
+def _runs(engine) -> list[Run]:
+    with Session(engine) as db:
+        return list(db.exec(select(Run).order_by(Run.id)).all())
+
+
+def test_limit_reset_time_waits_for_the_full_window():
+    now = datetime.now(UTC).replace(microsecond=0)
+    at, name = runner.limit_reset_time({"unifiedWindows": {
+        "five_hour": {"utilization": 0.4, "resetsAt": (now + timedelta(hours=1)).timestamp()},
+        "seven_day": {"utilization": 1.0, "resetsAt": (now + timedelta(days=2)).timestamp()},
+    }})
+    assert (at, name) == (now + timedelta(days=2), "7일")
+
+
+def test_usage_limit_pauses_queue_and_resumes_first(env, monkeypatch):
+    engine, started = env
+    monkeypatch.setattr(runner, "_safe_scan", lambda *_: None)
+    first = runner.start_run(1)
+    second = runner.start_run(2)
+    resets = datetime.now(UTC) + timedelta(hours=1)
+
+    REAL_WATCH(first.id, LimitProc(resets), "do 0", 2.0, 30)
+    try:
+        runs = _runs(engine)
+        assert (runs[0].status, runs[0].stop_reason) == ("failed", "usage_limit")
+        resume = runs[2]
+        assert (resume.task_id, resume.status, resume.prompt) == (1, "queued", runner.LIMIT_RESUME_PROMPT)
+        assert abs(runner._aware(resume.not_before) - (resets + runner.LIMIT_RESUME_MARGIN)) < timedelta(seconds=2)
+        assert _statuses(engine)[0] == ["queued", "queued", "todo"]
+        assert started == [first.id]  # 초기화 전에는 아무것도 시작하지 않는다
+        with Session(engine) as db:
+            assert runner.queue_paused_until(db) is not None
+
+        # 초기화 시각이 지나면 이어 가는 실행이 먼저, 그다음 원래 대기열 순서
+        with Session(engine) as db:
+            row = db.get(Run, resume.id)
+            row.not_before = datetime.now(UTC) - timedelta(minutes=1)
+            db.add(row)
+            db.commit()
+        runner._start_queued()
+        assert started == [first.id, resume.id]
+        _finish_running(engine)
+        assert started == [first.id, resume.id, second.id]
+    finally:
+        if runner._resume_timer:
+            runner._resume_timer.cancel()
+
+
+def test_usage_limit_resume_stops_after_max(env, monkeypatch):
+    engine, _ = env
+    monkeypatch.setattr(runner, "_safe_scan", lambda *_: None)
+    object.__setattr__(runner.get_settings(), "runner_limit_resume_max", 0)
+    first = runner.start_run(1)
+    REAL_WATCH(first.id, LimitProc(datetime.now(UTC) + timedelta(hours=1)), "do 0", 2.0, 30)
+    assert [r.status for r in _runs(engine)] == ["failed"]
+    assert _statuses(engine)[0][0] == "failed"
