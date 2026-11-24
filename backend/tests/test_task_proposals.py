@@ -34,3 +34,13 @@ def test_permissions_hint_lists_current_rules():
     hint = permissions_hint("Read,Bash(git fetch*)", "Bash(git push*)")
     assert "Bash(git fetch*)" in hint and "Bash(git push*)" in hint
     assert "try it again" in hint
+
+
+def test_runs_are_told_to_answer_in_korean():
+    from jb_workplace import runner
+    from jb_workplace.models import Task
+
+    args = runner._build_args("claude.exe", Task(id=1, project_id=1, title="t", prompt="p"), None, 2.0, [])
+    system = args[args.index("--append-system-prompt") + 1]
+    assert system.startswith(runner.LANGUAGE_HINT)
+    assert "Korean" in runner.resume_note("", "")

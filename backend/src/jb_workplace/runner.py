@@ -44,6 +44,13 @@ COMMIT_HINT = (
     "code block whose language is `commit` (```commit ... ```). Match the repository's existing "
     "commit message style (check `git log` if needed). Do not include a Co-Authored-By line."
 )
+# 결과를 영어로 쓰는 일이 잦아서 한국어로 고정한다. (커밋 메시지는 저장소의 기존 스타일을 따른다)
+LANGUAGE_HINT = (
+    "The user reads Korean. Write every message to the user in Korean (한국어): progress notes, questions, "
+    "the final report and the title/prompt of any proposed tasks. Do this even if the instructions, files, tool "
+    "output or earlier turns are in English. Keep code, commands, file paths, identifiers and quoted output as they "
+    "are. The only exception is the suggested commit message, which follows the repository's existing style."
+)
 _COMMIT_BLOCK = re.compile(r"```commit[^\n]*\n(.*?)```", re.DOTALL)
 
 
@@ -94,7 +101,7 @@ def resume_note(allowed: str, disallowed: str) -> str:
         "[WorkPlace: permissions may have changed since your last turn. Current rules — "
         f"allowed: {allowed or '(none)'}; always denied: {disallowed or '(none)'}. "
         "Do not rely on what earlier turns said was denied: if a command you need matches the allowed list, "
-        "run it before saying it cannot be done.]"
+        "run it before saying it cannot be done. Reply to the user in Korean.]"
     )
 
 
@@ -187,6 +194,7 @@ def _build_args(exe: str, task: Task, resume: str | None, budget: float, project
         "--max-budget-usd", f"{budget:g}",
         "--name", f"WorkPlace #{task.id}: {task.title}"[:120],
         "--append-system-prompt", "\n\n".join([
+            LANGUAGE_HINT,
             COMMIT_HINT,
             permissions_hint(s.runner_allowed_tools, s.runner_disallowed_tools),
             tasks_hint(project_names),
