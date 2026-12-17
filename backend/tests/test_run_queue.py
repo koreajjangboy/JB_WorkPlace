@@ -216,3 +216,29 @@ def test_usage_limit_resume_stops_after_max(env, monkeypatch):
     REAL_WATCH(first.id, LimitProc(datetime.now(UTC) + timedelta(hours=1)), "do 0", 2.0, 30)
     assert [r.status for r in _runs(engine)] == ["failed"]
     assert _statuses(engine)[0][0] == "failed"
+
+
+def test_other_projects_run_at_the_same_time(env, monkeypatch, tmp_path):
+    """같은 프로젝트는 하나씩, 다른 프로젝트는 동시에 실행한다."""
+    engine, started = env
+    settings = runner.get_settings().model_copy(update={"runner_max_concurrent": 2})
+    monkeypatch.setattr(runner, "get_settings", lambda: settings)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        other = Project(name="q", path=str(other_dir), scanned_at=now)
+        db.add(other)
+        db.commit()
+        db.add(Task(project_id=other.id, title="q0", prompt="do q", created_at=now, updated_at=now))
+        db.commit()
+
+    runner.start_run(1)  # 프로젝트 p: 바로 시작
+    runner.start_run(2)  # 프로젝트 p: 자리는 있지만 같은 프로젝트가 실행 중이라 대기
+    runner.start_run(4)  # 프로젝트 q: 바로 시작
+    assert _statuses(engine)[1] == ["running", "queued", "running"]
+
+    runner._finish(1, status="succeeded", error=None)
+    runner._start_queued()  # _watch 가 끝날 때 하는 일
+    assert _statuses(engine)[1] == ["succeeded", "running", "running"]
+    assert started == [1, 3, 2]

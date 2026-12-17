@@ -26,7 +26,7 @@ from .config import get_settings
 from .db import engine
 from .gitops import GitError, is_repo, snapshot
 from .models import Project, RateLimitSnapshot, Run, RunEvent, Task
-from .scanner.sessions import TOOL_INPUT_LIMIT, TOOL_RESULT_LIMIT, TEXT_LIMIT, _text_of, _truncate
+from .scanner.sessions import TOOL_INPUT_LIMIT, TOOL_RESULT_LIMIT, _text_of, _truncate
 
 log = logging.getLogger(__name__)
 
@@ -214,6 +214,20 @@ def queued_count(db: Session) -> int:
     return db.exec(select(func.count()).select_from(Run).where(Run.status == "queued")).one()
 
 
+# 같은 프로젝트에서 두 작업이 동시에 돌면 같은 파일을 함께 고치고, 작업별 변경 추적(baseline)과
+# 되돌리기가 서로 섞인다. 그래서 프로젝트마다 한 번에 하나만 실행하고, 다른 프로젝트끼리만 동시에 돌린다.
+def _busy_projects():
+    return select(Task.project_id).join(Run, Run.task_id == Task.id).where(Run.status == "running")
+
+
+def project_busy(db: Session, project_id: int) -> bool:
+    """이 프로젝트에 실행 중이거나 실행을 기다리는 작업이 있는지."""
+    return db.exec(
+        select(func.count()).select_from(Run).join(Task, Task.id == Run.task_id)
+        .where(Task.project_id == project_id, Run.status.in_(("running", "queued")))
+    ).one() > 0
+
+
 def start_run(task_id: int, prompt: str | None = None) -> Run:
     """작업을 실행한다. prompt가 없으면 작업의 원래 지시를 쓴다 (첫 실행).
 
@@ -241,8 +255,13 @@ def start_run(task_id: int, prompt: str | None = None) -> Run:
             if not text:
                 raise RunnerError("지시 내용을 입력하세요")
 
-            # 대기열에 이미 기다리는 실행이 있으면 새 실행도 그 뒤에 선다 (순서를 지킨다).
-            wait = running_count(db) >= settings.runner_max_concurrent or queued_count(db) > 0
+            # 자리가 없거나, 사용 한도로 대기열이 멈췄거나, 같은 프로젝트의 다른 작업이 실행 중이거나
+            # 먼저 기다리고 있으면 대기열에 선다. 다른 프로젝트의 작업은 기다리지 않는다.
+            wait = (
+                running_count(db) >= settings.runner_max_concurrent
+                or queue_paused_until(db) is not None
+                or project_busy(db, project.id)
+            )
             run = Run(task_id=task.id, prompt=text, status="queued", started_at=_now())
             task.status = "queued"
             task.updated_at = _now()
@@ -338,7 +357,7 @@ def _safe_start_queued() -> None:
 
 
 def _start_queued() -> None:
-    """빈 자리만큼 대기 중인 실행을 먼저 넣은 순서대로 시작한다.
+    """빈 자리만큼 대기 중인 실행을 먼저 넣은 순서대로 시작한다. 실행 중인 작업이 있는 프로젝트는 건너뛴다.
 
     사용 한도가 초기화되기를 기다리는 실행(not_before)이 있으면 그 시각까지 아무것도 시작하지 않고,
     시각이 되면 그 실행부터 시작한다.
@@ -353,8 +372,10 @@ def _start_queued() -> None:
                 if paused is not None:
                     _wake_at(paused)
                     return
+                # 실행 중인 작업이 없는 프로젝트의 대기 실행 중 가장 먼저 넣은 것
                 next_id = db.exec(
-                    select(Run.id).where(Run.status == "queued")
+                    select(Run.id).join(Task, Task.id == Run.task_id)
+                    .where(Run.status == "queued", Task.project_id.not_in(_busy_projects()))
                     .order_by(Run.not_before.is_(None), Run.id).limit(1)
                 ).first()
             if next_id is None:
@@ -525,7 +546,7 @@ def _handle_line(run_id: int, line: str, writer: _EventWriter, state: dict[str, 
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "text" and block.get("text", "").strip():
-                writer.add("text", {"text": _truncate(block["text"], TEXT_LIMIT)})
+                writer.add("text", {"text": block["text"]})
             elif block.get("type") == "tool_use":
                 tool_input = block.get("input") or {}
                 writer.add("tool_use", {
@@ -572,7 +593,7 @@ def _handle_line(run_id: int, line: str, writer: _EventWriter, state: dict[str, 
         writer.add("result", {
             "subtype": msg.get("subtype"),
             "is_error": bool(msg.get("is_error")),
-            "text": _truncate(str(msg.get("result") or ""), TEXT_LIMIT),
+            "text": str(msg.get("result") or ""),
             "cost_usd": msg.get("total_cost_usd"),
             "num_turns": msg.get("num_turns"),
             "duration_ms": msg.get("duration_ms"),
