@@ -191,3 +191,13 @@ class PriceRule(SQLModel, table=True):
     price_per_unit: float  # USD / 1 단위
     valid_from: datetime = _ts()
     note: str | None = None
+
+
+class AppSetting(SQLModel, table=True):
+    """화면에서 바꾸는 앱 설정 (키·값). 바꾸면 다시 시작하지 않아도 바로 적용된다."""
+
+    __tablename__ = "app_setting"
+
+    key: str = Field(primary_key=True)
+    value: str | None = None
+    updated_at: datetime = _ts()

@@ -22,6 +22,7 @@ from typing import Any
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from .claude_account import AccountError, claude_env
 from .config import get_settings
 from .db import engine
 from .gitops import GitError, is_repo, snapshot
@@ -400,6 +401,10 @@ def _launch(run_id: int) -> None:
             raise RunnerError("claude 실행 파일을 찾지 못했습니다. backend/.env 의 CLAUDE_EXE 를 설정하세요.", 503)
         if project is None or not project.exists or not Path(project.path).is_dir():
             raise RunnerError("프로젝트 폴더가 없습니다. [다시 스캔] 후 확인하세요.", 409)
+        try:
+            env = claude_env(db)  # 설정 화면에서 고른 계정. 실행할 때마다 읽어 바로 적용된다
+        except AccountError as exc:
+            raise RunnerError(str(exc), 409) from exc
         resume = task.session_id
 
         if task.baseline is None and is_repo(project.path):
@@ -444,8 +449,9 @@ def _launch(run_id: int) -> None:
             errors="replace",
             bufsize=1,
             creationflags=flags,
-            # 한글 출력이 깨지지 않게 (Claude가 export 를 앞에 붙이면 명령 전체가 거부된다)
-            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+            # 한글 출력이 깨지지 않게 하는 변수도 claude_env 가 넣는다
+            # (Claude가 export 를 앞에 붙이면 명령 전체가 거부된다)
+            env=env,
         )
     except OSError as exc:
         _finish(run_id, status="failed", error=f"claude 실행 실패: {exc}", stop_reason="error")
@@ -887,9 +893,11 @@ def check_rate_limit() -> tuple[bool, float | None, dict[str, int]]:
     try:
         proc = subprocess.run(
             args, input="Reply with the single word: ok", capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=90,
+            encoding="utf-8", errors="replace", timeout=90, env=claude_env(),  # 작업과 같은 계정의 한도를 본다
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+    except AccountError as exc:
+        raise RunnerError(str(exc), 409) from exc
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RunnerError(f"사용 한도를 확인하지 못했습니다: {exc}", 502) from exc
     saved, cost, tokens = False, None, {}

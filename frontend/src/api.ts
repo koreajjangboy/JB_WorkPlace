@@ -102,6 +102,34 @@ export const api = {
   folders: (path?: string) => request<FolderList>(`/api/folders${path ? `?path=${encodeURIComponent(path)}` : ""}`),
 };
 
+export type ClaudeAccountMode = "cli" | "personal" | "team";
+export type ClaudeAccount = {
+  mode: ClaudeAccountMode;
+  label: string;
+  tokens: Record<"personal" | "team", { saved: boolean; hint: string | null }>;
+};
+export type ClaudeAccountCheck = {
+  logged_in: boolean;
+  auth_method: string | null;
+  subscription: string | null;
+  org_name: string | null;
+  org_id: string | null;
+};
+
+const put = (body: unknown): RequestInit => ({
+  method: "PUT",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+export const accountApi = {
+  get: () => request<ClaudeAccount>("/api/claude-account"),
+  setMode: (mode: ClaudeAccountMode) => request<ClaudeAccount>("/api/claude-account", put({ mode })),
+  saveToken: (name: "personal" | "team", token: string) =>
+    request<ClaudeAccount>("/api/claude-account", put({ tokens: { [name]: token } })),
+  verify: () => request<ClaudeAccountCheck>("/api/claude-account/verify", { method: "POST" }),
+};
+
 export type FolderEntry = {
   name: string;
   path: string;

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from .claude_account import AccountError, account_status, update_account, verify_account
 from .config import get_settings
 from .db import engine, get_session
 from .models import Project, RateLimitSnapshot, Run, RunEvent, Task
@@ -215,6 +216,35 @@ def runner_status(db: Session = Depends(get_session)) -> RunnerStatus:
         allowed_tools=_split(s.runner_allowed_tools),
         disallowed_tools=_split(s.runner_disallowed_tools),
     )
+
+
+class ClaudeAccountIn(BaseModel):
+    mode: str | None = None  # cli | personal | team
+    tokens: dict[str, str | None] | None = None  # {"personal": "sk-ant-…"} · 빈 값이면 삭제
+
+
+@router.get("/claude-account")
+def get_claude_account(db: Session = Depends(get_session)) -> dict:
+    return account_status(db)
+
+
+@router.put("/claude-account")
+def put_claude_account(body: ClaudeAccountIn, db: Session = Depends(get_session)) -> dict:
+    try:
+        return update_account(db, mode=body.mode, tokens=body.tokens)
+    except AccountError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/claude-account/verify")
+def verify_claude_account(db: Session = Depends(get_session)) -> dict:
+    exe = get_settings().resolved_claude_exe
+    if not exe:
+        raise HTTPException(503, "claude 실행 파일을 찾지 못했습니다")
+    try:
+        return verify_account(exe, db)
+    except AccountError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/tasks", response_model=list[TaskOut])
