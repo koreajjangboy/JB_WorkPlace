@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from .claude_account import AccountError, account_status, update_account, verify_account
 from .config import get_settings
 from .db import engine, get_session
 from .models import Project, RateLimitSnapshot, Run, RunEvent, Task
@@ -23,6 +24,9 @@ from .runner import (
     MAX_MINUTES_CAP,
     RunnerError,
     make_title,
+    cancel_queued,
+    queue_paused_until,
+    queued_count,
     running_count,
     start_run,
     stop_run,
@@ -55,6 +59,7 @@ class RunOut(BaseModel):
     stop_reason: str | None
     max_budget_usd: float | None
     max_minutes: int | None
+    not_before: datetime | None = None
 
 
 class TaskOut(BaseModel):
@@ -135,6 +140,8 @@ class RunnerStatus(BaseModel):
     claude_path: str | None
     running: int
     max_concurrent: int
+    queued: int = 0
+    paused_until: datetime | None = None  # 사용 한도가 초기화될 때까지 대기열이 멈춰 있으면 그 시각
     max_minutes: int
     max_budget_usd: float
     model: str | None
@@ -200,6 +207,8 @@ def runner_status(db: Session = Depends(get_session)) -> RunnerStatus:
         claude_found=exe is not None,
         claude_path=exe,
         running=running_count(db),
+        queued=queued_count(db),
+        paused_until=queue_paused_until(db),
         max_concurrent=s.runner_max_concurrent,
         max_minutes=s.runner_max_minutes,
         max_budget_usd=s.runner_max_budget_usd,
@@ -207,6 +216,35 @@ def runner_status(db: Session = Depends(get_session)) -> RunnerStatus:
         allowed_tools=_split(s.runner_allowed_tools),
         disallowed_tools=_split(s.runner_disallowed_tools),
     )
+
+
+class ClaudeAccountIn(BaseModel):
+    mode: str | None = None  # cli | personal | team
+    tokens: dict[str, str | None] | None = None  # {"personal": "sk-ant-…"} · 빈 값이면 삭제
+
+
+@router.get("/claude-account")
+def get_claude_account(db: Session = Depends(get_session)) -> dict:
+    return account_status(db)
+
+
+@router.put("/claude-account")
+def put_claude_account(body: ClaudeAccountIn, db: Session = Depends(get_session)) -> dict:
+    try:
+        return update_account(db, mode=body.mode, tokens=body.tokens)
+    except AccountError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/claude-account/verify")
+def verify_claude_account(db: Session = Depends(get_session)) -> dict:
+    exe = get_settings().resolved_claude_exe
+    if not exe:
+        raise HTTPException(503, "claude 실행 파일을 찾지 못했습니다")
+    try:
+        return verify_account(exe, db)
+    except AccountError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/tasks", response_model=list[TaskOut])
@@ -418,6 +456,10 @@ def stop(run_id: int, db: Session = Depends(get_session)) -> dict:
     run = db.get(Run, run_id)
     if run is None:
         raise HTTPException(404, "실행을 찾을 수 없습니다")
+    if run.status == "queued":
+        if not cancel_queued(run_id):
+            raise HTTPException(409, "이미 시작됐거나 끝난 실행입니다")
+        return {"ok": True}
     if run.status != "running":
         raise HTTPException(409, "이미 끝난 실행입니다")
     if not stop_run(run_id):
@@ -465,7 +507,7 @@ async def run_stream(run_id: int, request: Request, after: int = -1) -> Streamin
             if run and run.status != last_status:
                 last_status = run.status
                 yield f"event: run\ndata: {run.model_dump_json()}\n\n"
-            if run and run.status != "running" and not events:
+            if run and run.status not in ("running", "queued") and not events:
                 yield "event: end\ndata: {}\n\n"
                 return
             idle = 0 if events else idle + 1
@@ -556,8 +598,8 @@ def get_diff(task_id: int, path: str, db: Session = Depends(get_session)) -> dic
 @router.post("/tasks/{task_id}/commit")
 def commit_task(task_id: int, body: CommitIn, db: Session = Depends(get_session)) -> dict:
     task = _get_task(db, task_id)
-    if task.status == "running":
-        raise HTTPException(409, "실행 중에는 커밋할 수 없습니다")
+    if task.status in ("running", "queued"):
+        raise HTTPException(409, "실행 중이거나 대기 중에는 커밋할 수 없습니다")
     allowed = {f.path for f in _changes(db, task)}
     unknown = [p for p in body.files if p not in allowed]
     if unknown:
@@ -589,8 +631,8 @@ def commit_task(task_id: int, body: CommitIn, db: Session = Depends(get_session)
 def complete_task(task_id: int, db: Session = Depends(get_session)) -> TaskOut:
     """커밋하지 않고 완료로 표시한다 (직접 커밋했거나, 바꾼 파일이 없는 작업)."""
     task = _get_task(db, task_id)
-    if task.status == "running":
-        raise HTTPException(409, "실행 중인 작업입니다")
+    if task.status in ("running", "queued"):
+        raise HTTPException(409, "실행 중이거나 대기 중인 작업입니다")
     task.status = "done"
     task.updated_at = datetime.now(UTC)
     db.add(task)
@@ -607,8 +649,8 @@ class RevertIn(BaseModel):
 def revert_task(task_id: int, body: RevertIn, db: Session = Depends(get_session)) -> dict:
     """작업이 바꾼 파일 중 고른 것을 첫 실행 직전 상태로 되돌린다."""
     task = _get_task(db, task_id)
-    if task.status == "running":
-        raise HTTPException(409, "실행 중에는 되돌릴 수 없습니다")
+    if task.status in ("running", "queued"):
+        raise HTTPException(409, "실행 중이거나 대기 중에는 되돌릴 수 없습니다")
     if task.baseline is None:
         raise HTTPException(409, "변경 추적 전에 실행된 작업이라 되돌릴 수 없습니다")
     by_path = {c.path: c for c in _changes(db, task)}

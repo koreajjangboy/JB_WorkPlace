@@ -15,18 +15,19 @@ import os
 import subprocess
 import threading
 from collections import deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from .claude_account import AccountError, claude_env
 from .config import get_settings
 from .db import engine
 from .gitops import GitError, is_repo, snapshot
 from .models import Project, RateLimitSnapshot, Run, RunEvent, Task
-from .scanner.sessions import TOOL_INPUT_LIMIT, TOOL_RESULT_LIMIT, TEXT_LIMIT, _text_of, _truncate
+from .scanner.sessions import TOOL_INPUT_LIMIT, TOOL_RESULT_LIMIT, _text_of, _truncate
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,13 @@ COMMIT_HINT = (
     "If you changed any files, end your final message with a suggested commit message in a fenced "
     "code block whose language is `commit` (```commit ... ```). Match the repository's existing "
     "commit message style (check `git log` if needed). Do not include a Co-Authored-By line."
+)
+# 결과를 영어로 쓰는 일이 잦아서 한국어로 고정한다. (커밋 메시지는 저장소의 기존 스타일을 따른다)
+LANGUAGE_HINT = (
+    "The user reads Korean. Write every message to the user in Korean (한국어): progress notes, questions, "
+    "the final report and the title/prompt of any proposed tasks. Do this even if the instructions, files, tool "
+    "output or earlier turns are in English. Keep code, commands, file paths, identifiers and quoted output as they "
+    "are. The only exception is the suggested commit message, which follows the repository's existing style."
 )
 _COMMIT_BLOCK = re.compile(r"```commit[^\n]*\n(.*?)```", re.DOTALL)
 
@@ -66,6 +74,36 @@ TASKS_HINT = (
 _TASKS_BLOCK = re.compile(r"```workplace-tasks[^\n]*\n(.*?)```", re.DOTALL)
 MAX_PROPOSALS = 30
 MAX_HINT_PROJECTS = 200
+
+
+def permissions_hint(allowed: str, disallowed: str) -> str:
+    """이번 실행의 권한. 이어 가는 세션에는 예전 거부 안내("이 세션 동안 계속 거부된다")가 남아 있어서,
+    허용 목록이 바뀐 뒤에도 Claude가 다시 시도하지 않는 일을 막는다."""
+    return (
+        "WorkPlace permissions for this run (current; they may have changed since earlier runs in this session). "
+        f"Allowed without approval: {allowed or '(none)'}. Always denied: {disallowed or '(none)'}. "
+        "Anything else is denied automatically because no one can approve prompts. "
+        "Rules match the start of each command: run one command per Bash call from the project root with the "
+        "relative path as listed (e.g. `.venv/Scripts/python.exe -m pkg.mod`, not an absolute path). "
+        "In chained commands (;, &&, |, $(...), heredocs) every part must be allowed on its own, so avoid "
+        "`export`, pipes to grep/head/awk, for loops and temp files made with cat or heredocs; write helper scripts "
+        "with the Write tool instead. Do not redirect output to a file (`> file`, `2> file`, `tee`): a redirect is a "
+        "file write and gets the whole command denied. Let the output print, or make the script write its own files. "
+        "PYTHONIOENCODING=utf-8 and PYTHONUTF8=1 are already set. "
+        "Earlier denial notices in this conversation applied to earlier runs only: if a command was denied before "
+        "but matches the allowed list above, try it again now."
+    )
+
+
+def resume_note(allowed: str, disallowed: str) -> str:
+    """이어서 실행할 때 지시 앞에 붙이는 권한 안내. 시스템 프롬프트의 안내만으로는
+    대화에 남은 예전 판단("rm 은 항상 거부된다")을 믿고 시도도 하지 않는 일이 있어서, 메시지에서 직접 알린다."""
+    return (
+        "[WorkPlace: permissions may have changed since your last turn. Current rules — "
+        f"allowed: {allowed or '(none)'}; always denied: {disallowed or '(none)'}. "
+        "Do not rely on what earlier turns said was denied: if a command you need matches the allowed list, "
+        "run it before saying it cannot be done. Reply to the user in Korean.]"
+    )
 
 
 def tasks_hint(project_names: list[str]) -> str:
@@ -129,6 +167,11 @@ MAX_MINUTES_CAP = 480
 
 # 한도에 걸려 멈춘 뒤 [이어서 계속]을 누르면 보내는 지시
 CONTINUE_PROMPT = "이전 실행이 실행 한도(비용 또는 시간)에 걸려 중간에 멈췄습니다. 멈춘 지점부터 이어서 작업을 끝까지 계속해 주세요."
+# 사용 한도가 초기화된 뒤 자동으로 이어 갈 때 보내는 지시
+LIMIT_RESUME_PROMPT = "이전 실행이 Claude 사용 한도에 걸려 중간에 멈췄고, 이제 한도가 초기화되었습니다. 멈춘 지점부터 이어서 작업을 끝까지 계속해 주세요."
+LIMIT_RESUME_MARGIN = timedelta(minutes=2)  # 초기화 시각보다 조금 늦게 시작한다
+LIMIT_RESUME_FALLBACK = timedelta(minutes=30)  # 초기화 시각을 알 수 없을 때
+_LIMIT_TEXT = re.compile(r"hit your .{0,40}limit", re.IGNORECASE)
 
 
 def effective_limits(task: Task) -> tuple[float, int]:
@@ -151,7 +194,12 @@ def _build_args(exe: str, task: Task, resume: str | None, budget: float, project
         "--disallowedTools", s.runner_disallowed_tools,
         "--max-budget-usd", f"{budget:g}",
         "--name", f"WorkPlace #{task.id}: {task.title}"[:120],
-        "--append-system-prompt", COMMIT_HINT + "\n\n" + tasks_hint(project_names),
+        "--append-system-prompt", "\n\n".join([
+            LANGUAGE_HINT,
+            COMMIT_HINT,
+            permissions_hint(s.runner_allowed_tools, s.runner_disallowed_tools),
+            tasks_hint(project_names),
+        ]),
     ]
     if s.runner_model:
         args += ["--model", s.runner_model]
@@ -163,11 +211,32 @@ def _build_args(exe: str, task: Task, resume: str | None, budget: float, project
 # ---------------------------------------------------------------- 시작 / 중단
 
 
+def queued_count(db: Session) -> int:
+    return db.exec(select(func.count()).select_from(Run).where(Run.status == "queued")).one()
+
+
+# 같은 프로젝트에서 두 작업이 동시에 돌면 같은 파일을 함께 고치고, 작업별 변경 추적(baseline)과
+# 되돌리기가 서로 섞인다. 그래서 프로젝트마다 한 번에 하나만 실행하고, 다른 프로젝트끼리만 동시에 돌린다.
+def _busy_projects():
+    return select(Task.project_id).join(Run, Run.task_id == Task.id).where(Run.status == "running")
+
+
+def project_busy(db: Session, project_id: int) -> bool:
+    """이 프로젝트에 실행 중이거나 실행을 기다리는 작업이 있는지."""
+    return db.exec(
+        select(func.count()).select_from(Run).join(Task, Task.id == Run.task_id)
+        .where(Task.project_id == project_id, Run.status.in_(("running", "queued")))
+    ).one() > 0
+
+
 def start_run(task_id: int, prompt: str | None = None) -> Run:
-    """작업을 실행한다. prompt가 없으면 작업의 원래 지시를 쓴다 (첫 실행)."""
+    """작업을 실행한다. prompt가 없으면 작업의 원래 지시를 쓴다 (첫 실행).
+
+    동시 실행 한도가 차 있으면 거부하지 않고 대기열에 넣는다 (Run.status = "queued").
+    앞 실행이 끝나면 먼저 넣은 순서대로 자동으로 시작된다.
+    """
     settings = get_settings()
-    exe = settings.resolved_claude_exe
-    if not exe:
+    if not settings.resolved_claude_exe:
         raise RunnerError("claude 실행 파일을 찾지 못했습니다. backend/.env 의 CLAUDE_EXE 를 설정하세요.", 503)
 
     with _lock:
@@ -180,77 +249,224 @@ def start_run(task_id: int, prompt: str | None = None) -> Run:
                 raise RunnerError("프로젝트 폴더가 없습니다. [다시 스캔] 후 확인하세요.", 409)
             if task.status == "running":
                 raise RunnerError("이 작업은 이미 실행 중입니다", 409)
-            if running_count(db) >= settings.runner_max_concurrent:
-                raise RunnerError(
-                    f"동시에 {settings.runner_max_concurrent}개까지만 실행할 수 있습니다. 실행 중인 작업이 끝난 뒤 다시 시도하세요.",
-                    409,
-                )
+            if task.status == "queued":
+                raise RunnerError("이 작업은 이미 실행 대기 중입니다", 409)
             resume = task.session_id
             text = (prompt or "").strip() or (task.prompt if resume is None else "")
             if not text:
                 raise RunnerError("지시 내용을 입력하세요")
 
-            if task.baseline is None and is_repo(project.path):
-                # 첫 실행 직전의 변경 상태를 기록해 두고, 나중에 이 작업이 바꾼 파일만 가려낸다.
-                try:
-                    task.baseline = snapshot(project.path)
-                except GitError as exc:
-                    log.info("변경 추적 기준을 만들지 못함 (task %s): %s", task.id, exc)
-
-            budget, minutes = effective_limits(task)
-            run = Run(
-                task_id=task.id,
-                prompt=text,
-                status="running",
-                started_at=_now(),
-                resumed_from=resume,
-                max_budget_usd=budget,
-                max_minutes=minutes,
+            # 자리가 없거나, 사용 한도로 대기열이 멈췄거나, 같은 프로젝트의 다른 작업이 실행 중이거나
+            # 먼저 기다리고 있으면 대기열에 선다. 다른 프로젝트의 작업은 기다리지 않는다.
+            wait = (
+                running_count(db) >= settings.runner_max_concurrent
+                or queue_paused_until(db) is not None
+                or project_busy(db, project.id)
             )
-            task.status = "running"
+            run = Run(task_id=task.id, prompt=text, status="queued", started_at=_now())
+            task.status = "queued"
             task.updated_at = _now()
             db.add(run)
             db.add(task)
             db.commit()
             db.refresh(run)
-            db.refresh(task)
-            run_id, cwd = run.id, project.path
-            project_names = list(db.exec(
-                select(Project.name).where(Project.exists == True, Project.hidden == False)  # noqa: E712
-            ).all())
-            args = _build_args(exe, task, resume, budget, project_names)
+            run_id = run.id
 
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if wait:
+            log.info("실행 대기열에 넣음: run %s (task %s)", run_id, task_id)
+        else:
+            try:
+                _launch(run_id)
+            except RunnerError as exc:
+                with Session(engine) as db:
+                    if (row := db.get(Run, run_id)) and row.status == "queued":
+                        _finish(run_id, status="failed", error=str(exc), stop_reason="error")
+                raise
+
+    if wait:
+        _start_queued()  # 한도가 그사이 비었을 수 있다
+    with Session(engine) as db:
+        return db.get(Run, run_id)
+
+
+def cancel_queued(run_id: int) -> bool:
+    """대기 중인 실행을 취소한다. 작업은 실행 전 상태로 돌아간다."""
+    with _lock, Session(engine) as db:
+        run = db.get(Run, run_id)
+        if run is None or run.status != "queued":
+            return False
+        run.status = "stopped"
+        run.stop_reason = "stopped"
+        run.error = "대기를 취소했습니다"
+        run.ended_at = _now()
+        db.add(run)
+        task = db.get(Task, run.task_id)
+        if task:
+            task.status = _status_before_queue(db, task.id, run.id)
+            task.updated_at = _now()
+            db.add(task)
+        db.commit()
+    # 사용 한도를 기다리던 실행을 취소했으면 대기열이 다시 움직일 수 있다.
+    _safe_start_queued()
+    return True
+
+
+def _status_before_queue(db: Session, task_id: int, queued_run_id: int) -> str:
+    prev = db.exec(
+        select(Run).where(Run.task_id == task_id, Run.id != queued_run_id, Run.error != "대기를 취소했습니다")
+        .order_by(Run.id.desc()).limit(1)
+    ).first()
+    if prev is None:
+        return "todo"
+    return "review" if prev.status == "succeeded" else "failed"
+
+
+def queue_paused_until(db: Session) -> datetime | None:
+    """사용 한도 때문에 대기열 전체가 멈춰 있으면 다시 시작할 시각. 아니면 None."""
+    until = db.exec(
+        select(func.max(Run.not_before)).where(Run.status == "queued", Run.not_before != None)  # noqa: E711
+    ).one()
+    if until is None:
+        return None
+    until = _aware(until)
+    return until if until > _now() else None
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+_resume_timer: threading.Timer | None = None
+
+
+def _wake_at(when: datetime) -> None:
+    """when 이 되면 대기열을 다시 확인한다. (호출하는 쪽이 _lock 을 잡고 있다)"""
+    global _resume_timer
+    if _resume_timer is not None:
+        _resume_timer.cancel()
+    delay = max(1.0, (when - _now()).total_seconds() + 1)
+    _resume_timer = threading.Timer(delay, _safe_start_queued)
+    _resume_timer.daemon = True
+    _resume_timer.start()
+
+
+def _safe_start_queued() -> None:
+    try:
+        _start_queued()
+    except Exception:
+        log.exception("대기 실행 시작 실패")
+
+
+def _start_queued() -> None:
+    """빈 자리만큼 대기 중인 실행을 먼저 넣은 순서대로 시작한다. 실행 중인 작업이 있는 프로젝트는 건너뛴다.
+
+    사용 한도가 초기화되기를 기다리는 실행(not_before)이 있으면 그 시각까지 아무것도 시작하지 않고,
+    시각이 되면 그 실행부터 시작한다.
+    """
+    settings = get_settings()
+    while True:
+        with _lock:
+            with Session(engine) as db:
+                if running_count(db) >= settings.runner_max_concurrent:
+                    return
+                paused = queue_paused_until(db)
+                if paused is not None:
+                    _wake_at(paused)
+                    return
+                # 실행 중인 작업이 없는 프로젝트의 대기 실행 중 가장 먼저 넣은 것
+                next_id = db.exec(
+                    select(Run.id).join(Task, Task.id == Run.task_id)
+                    .where(Run.status == "queued", Task.project_id.not_in(_busy_projects()))
+                    .order_by(Run.not_before.is_(None), Run.id).limit(1)
+                ).first()
+            if next_id is None:
+                return
+            try:
+                _launch(next_id)
+            except Exception as exc:  # 한 건이 실패해도 다음 대기 실행은 시작한다
+                log.warning("대기 실행 시작 실패 (run %s): %s", next_id, exc)
+                with Session(engine) as db:
+                    if (row := db.get(Run, next_id)) and row.status == "queued":
+                        _finish(next_id, status="failed", error=str(exc), stop_reason="error")
+
+
+def _launch(run_id: int) -> None:
+    """대기 중인 실행을 실제로 시작한다. 호출하는 쪽이 _lock 을 잡고 있어야 한다."""
+    exe = get_settings().resolved_claude_exe
+    with Session(engine) as db:
+        run = db.get(Run, run_id)
+        task = db.get(Task, run.task_id)
+        project = db.get(Project, task.project_id)
+        if not exe:
+            raise RunnerError("claude 실행 파일을 찾지 못했습니다. backend/.env 의 CLAUDE_EXE 를 설정하세요.", 503)
+        if project is None or not project.exists or not Path(project.path).is_dir():
+            raise RunnerError("프로젝트 폴더가 없습니다. [다시 스캔] 후 확인하세요.", 409)
         try:
-            proc = subprocess.Popen(
-                args,
-                cwd=cwd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=flags,
-            )
-        except OSError as exc:
-            _finish(run_id, status="failed", error=f"claude 실행 실패: {exc}", stop_reason="error")
-            raise RunnerError(f"claude 실행 실패: {exc}", 500) from exc
+            env = claude_env(db)  # 설정 화면에서 고른 계정. 실행할 때마다 읽어 바로 적용된다
+        except AccountError as exc:
+            raise RunnerError(str(exc), 409) from exc
+        resume = task.session_id
 
-        _procs[run_id] = proc
-        with Session(engine) as db:
-            row = db.get(Run, run_id)
-            row.pid = proc.pid
-            db.add(row)
-            db.commit()
-            db.refresh(row)
-            result = row
+        if task.baseline is None and is_repo(project.path):
+            # 첫 실행 직전의 변경 상태를 기록해 두고, 나중에 이 작업이 바꾼 파일만 가려낸다.
+            # (대기했다면 실제로 시작하는 지금 찍어야 앞 작업이 바꾼 파일이 섞이지 않는다)
+            try:
+                task.baseline = snapshot(project.path)
+            except GitError as exc:
+                log.info("변경 추적 기준을 만들지 못함 (task %s): %s", task.id, exc)
+
+        budget, minutes = effective_limits(task)
+        run.status = "running"
+        run.started_at = _now()
+        run.resumed_from = resume
+        run.max_budget_usd = budget
+        run.max_minutes = minutes
+        task.status = "running"
+        task.updated_at = _now()
+        db.add(run)
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        text, cwd = run.prompt, project.path
+        if resume:
+            s = get_settings()
+            text = resume_note(s.runner_allowed_tools, s.runner_disallowed_tools) + "\n\n" + text
+        project_names = list(db.exec(
+            select(Project.name).where(Project.exists == True, Project.hidden == False)  # noqa: E712
+        ).all())
+        args = _build_args(exe, task, resume, budget, project_names)
+
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=flags,
+            # 한글 출력이 깨지지 않게 하는 변수도 claude_env 가 넣는다
+            # (Claude가 export 를 앞에 붙이면 명령 전체가 거부된다)
+            env=env,
+        )
+    except OSError as exc:
+        _finish(run_id, status="failed", error=f"claude 실행 실패: {exc}", stop_reason="error")
+        raise RunnerError(f"claude 실행 실패: {exc}", 500) from exc
+
+    _procs[run_id] = proc
+    with Session(engine) as db:
+        row = db.get(Run, run_id)
+        row.pid = proc.pid
+        db.add(row)
+        db.commit()
 
     threading.Thread(
         target=_watch, args=(run_id, proc, text, budget, minutes), daemon=True, name=f"run-{run_id}"
     ).start()
-    return result
 
 
 def stop_run(run_id: int) -> bool:
@@ -336,7 +552,7 @@ def _handle_line(run_id: int, line: str, writer: _EventWriter, state: dict[str, 
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "text" and block.get("text", "").strip():
-                writer.add("text", {"text": _truncate(block["text"], TEXT_LIMIT)})
+                writer.add("text", {"text": block["text"]})
             elif block.get("type") == "tool_use":
                 tool_input = block.get("input") or {}
                 writer.add("tool_use", {
@@ -383,7 +599,7 @@ def _handle_line(run_id: int, line: str, writer: _EventWriter, state: dict[str, 
         writer.add("result", {
             "subtype": msg.get("subtype"),
             "is_error": bool(msg.get("is_error")),
-            "text": _truncate(str(msg.get("result") or ""), TEXT_LIMIT),
+            "text": str(msg.get("result") or ""),
             "cost_usd": msg.get("total_cost_usd"),
             "num_turns": msg.get("num_turns"),
             "duration_ms": msg.get("duration_ms"),
@@ -392,7 +608,10 @@ def _handle_line(run_id: int, line: str, writer: _EventWriter, state: dict[str, 
         return
 
     if mtype == "rate_limit_event":
-        _save_rate_limit(run_id, msg.get("rate_limit_info") or {})
+        info = msg.get("rate_limit_info") or {}
+        _save_rate_limit(run_id, info)
+        if info.get("status") == "rejected":
+            state["limit_info"] = info
     # task_summary 같은 나머지 메시지는 화면에 필요 없어 버린다.
 
 
@@ -421,6 +640,61 @@ def _save_rate_limit(run_id: int, info: dict[str, Any]) -> None:
             overage_status=info.get("overageStatus"),
         ))
         db.commit()
+
+
+def limit_reset_time(info: dict[str, Any] | None) -> tuple[datetime, str]:
+    """다 찬 사용 한도의 초기화 시각과 이름 ("5시간" / "7일"). 알 수 없으면 지금부터 30분 뒤."""
+    info = info or {}
+    windows = info.get("unifiedWindows") or {}
+    names = {"five_hour": "5시간", "seven_day": "7일"}
+    full = [
+        (at, names.get(key, key))
+        for key, w in windows.items()
+        if (w or {}).get("utilization") is not None and w["utilization"] >= 1 and (at := _epoch(w.get("resetsAt")))
+    ]
+    if full:
+        return max(full)  # 둘 다 찼으면 늦게 풀리는 쪽을 기다린다
+    if at := _epoch(info.get("resetsAt")):
+        return at, names.get(info.get("rateLimitType"), "사용")
+    return _now() + LIMIT_RESUME_FALLBACK, "사용"
+
+
+def _local_hm(at: datetime) -> str:
+    local = at.astimezone()
+    return local.strftime("%H:%M") if local.date() == datetime.now().astimezone().date() else local.strftime("%m/%d %H:%M")
+
+
+def schedule_limit_resume(run_id: int, resets_at: datetime) -> bool:
+    """사용 한도에 걸려 끝난 실행의 작업을, 한도가 초기화된 뒤 이어 가도록 대기열 맨 앞에 넣는다."""
+    s = get_settings()
+    if not s.runner_resume_after_limit:
+        return False
+    with _lock, Session(engine) as db:
+        run = db.get(Run, run_id)
+        task = db.get(Task, run.task_id)
+        if task is None or task.status in ("running", "queued"):
+            return False
+        # 연달아 사용 한도로 끝난 실행 수 (자동으로 이어 간 실행이 또 걸린 경우 포함)
+        streak = 0
+        for prev in db.exec(select(Run).where(Run.task_id == task.id).order_by(Run.id.desc())).all():
+            if prev.stop_reason != "usage_limit":
+                break
+            streak += 1
+        if streak > s.runner_limit_resume_max:
+            log.info("자동 재개 횟수를 넘어 멈춤 (task %s)", task.id)
+            return False
+        # 세션이 없으면 (첫 응답 전에 멈춤) 같은 지시로 처음부터 다시 시작한다.
+        prompt = LIMIT_RESUME_PROMPT if task.session_id else run.prompt
+        db.add(Run(
+            task_id=task.id, prompt=prompt, status="queued",
+            started_at=_now(), not_before=resets_at + LIMIT_RESUME_MARGIN,
+        ))
+        task.status = "queued"
+        task.updated_at = _now()
+        db.add(task)
+        db.commit()
+    log.info("사용 한도 초기화 뒤 자동 재개 예약 (task %s, %s)", run.task_id, resets_at)
+    return True
 
 
 def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minutes: int) -> None:
@@ -464,6 +738,7 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
     reason = _kill_reasons.pop(run_id, None)
     result = state.get("result")
     stop_reason: str | None = None
+    limit_resets_at: datetime | None = None
     if reason == "stopped":
         status, error, stop_reason = "stopped", "사용자가 중단했습니다", "stopped"
     elif reason == "timeout":
@@ -473,6 +748,12 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
         status, error, stop_reason = "failed", f"결과 없이 종료됐습니다 (종료 코드 {code}){': ' + tail if tail else ''}", "error"
     elif result.get("subtype") == "error_max_budget_usd" or result.get("terminal_reason") == "budget_exhausted":
         status, error, stop_reason = "failed", f"비용 한도(${budget:g})에 도달해 멈췄습니다. [이어서 계속]으로 이어 갈 수 있습니다.", "budget"
+    elif (state.get("limit_info") or _LIMIT_TEXT.search(str(result.get("result") or ""))) and (
+        result.get("is_error") or result.get("subtype") != "success"
+    ):
+        limit_resets_at, window = limit_reset_time(state.get("limit_info"))
+        status, stop_reason = "failed", "usage_limit"
+        error = f"Claude 사용 한도({window})에 도달해 멈췄습니다 ({_local_hm(limit_resets_at)} 초기화)."
     elif result.get("is_error") or result.get("subtype") != "success":
         status, error, stop_reason = "failed", f"{result.get('subtype')}: {str(result.get('result') or '')[:300]}", "error"
     else:
@@ -490,6 +771,18 @@ def _watch(run_id: int, proc: subprocess.Popen, prompt: str, budget: float, minu
         commit_message=extract_commit_message(final_text),
         proposals=extract_task_proposals(final_text),
     )
+    if stop_reason == "usage_limit" and limit_resets_at:
+        try:
+            if schedule_limit_resume(run_id, limit_resets_at):
+                writer.add("error", {"text": f"{_local_hm(limit_resets_at + LIMIT_RESUME_MARGIN)} 이후 자동으로 이어 갑니다.", "stop_reason": stop_reason})
+        except Exception:
+            log.exception("사용 한도 뒤 자동 재개 예약 실패 (run %s)", run_id)
+
+    # 자리가 났으니 대기 중인 다음 실행을 시작한다.
+    try:
+        _start_queued()
+    except Exception:
+        log.exception("대기 실행 시작 실패")
 
     # 이번 실행의 세션 기록도 색인하도록 스캔을 한 번 돌린다.
     from .sync import run_scan
@@ -576,6 +869,8 @@ def recover_orphans() -> None:
         db.commit()
         if runs:
             log.warning("중단된 실행 %d개를 정리했습니다", len(runs))
+    # 서버가 꺼져 있는 동안 기다리던 실행은 그대로 대기열에 남아 있다. 이제 시작한다.
+    threading.Thread(target=_start_queued, daemon=True, name="start-queued").start()
 
 
 # ---------------------------------------------------------------- 사용 한도 지금 확인
@@ -598,9 +893,11 @@ def check_rate_limit() -> tuple[bool, float | None, dict[str, int]]:
     try:
         proc = subprocess.run(
             args, input="Reply with the single word: ok", capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=90,
+            encoding="utf-8", errors="replace", timeout=90, env=claude_env(),  # 작업과 같은 계정의 한도를 본다
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+    except AccountError as exc:
+        raise RunnerError(str(exc), 409) from exc
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RunnerError(f"사용 한도를 확인하지 못했습니다: {exc}", 502) from exc
     saved, cost, tokens = False, None, {}

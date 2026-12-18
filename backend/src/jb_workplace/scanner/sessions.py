@@ -11,7 +11,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-TEXT_LIMIT = 4000
 TOOL_INPUT_LIMIT = 1500
 TOOL_RESULT_LIMIT = 2000
 FIRST_PROMPT_LIMIT = 300
@@ -220,7 +219,7 @@ def read_transcript(path: Path) -> list[dict[str, Any]]:
                 entries.append({
                     "kind": "command" if _looks_like_command(text) else "user",
                     "ts": ts,
-                    "text": _truncate(text, TEXT_LIMIT),
+                    "text": text,
                 })
             continue
 
@@ -236,7 +235,7 @@ def read_transcript(path: Path) -> list[dict[str, Any]]:
                 entries.append({
                     "kind": "assistant",
                     "ts": ts,
-                    "text": _truncate(block["text"], TEXT_LIMIT),
+                    "text": block["text"],
                     "model": message.get("model"),
                 })
             elif btype == "tool_use":

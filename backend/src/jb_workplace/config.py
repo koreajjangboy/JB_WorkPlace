@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     runner_max_minutes: int = 30
     runner_max_budget_usd: float = 2.0  # 실행 1회당 비용 상한 (--max-budget-usd)
     runner_model: str = ""  # 비워 두면 Claude Code 기본 모델
+    # 구독 사용 한도에 걸려 멈추면, 한도가 초기화된 뒤 같은 세션으로 자동으로 이어 간다.
+    # 그동안 대기열의 다른 실행도 시작하지 않는다 (시작해도 바로 실패하므로).
+    runner_resume_after_limit: bool = True
+    runner_limit_resume_max: int = 3  # 한 작업이 연달아 자동으로 이어 갈 수 있는 횟수
     # 커밋 메시지 초안을 쓸 때 쓰는 모델과 비용 상한 (읽기만 하는 짧은 실행)
     commit_message_model: str = "sonnet"
     commit_message_budget_usd: float = 0.5

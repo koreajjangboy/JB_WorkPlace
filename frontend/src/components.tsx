@@ -58,6 +58,7 @@ export function Badge({ children, tone = "zinc" }: { children: ReactNode; tone?:
 type Tone = "zinc" | "amber" | "blue" | "green" | "red";
 const STATUS: Record<string, [string, Tone]> = {
   todo: ["할 일", "zinc"],
+  queued: ["대기 중", "zinc"],
   running: ["실행 중", "blue"],
   review: ["리뷰", "amber"],
   done: ["완료", "green"],

@@ -64,7 +64,7 @@ class Task(SQLModel, table=True):
     project_id: int = Field(foreign_key="project.id", index=True)
     title: str
     prompt: str
-    status: str = Field(default="todo", index=True)  # todo | running | review | done | failed
+    status: str = Field(default="todo", index=True)  # todo | queued | running | review | done | failed
     session_id: str | None = None  # 다시 지시할 때 이어 갈 Claude 세션
     created_at: datetime = _ts()
     updated_at: datetime = _ts(index=True)
@@ -88,7 +88,7 @@ class Run(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     task_id: int = Field(foreign_key="task.id", index=True)
     prompt: str
-    status: str = Field(default="running", index=True)  # running | succeeded | failed | stopped
+    status: str = Field(default="running", index=True)  # queued | running | succeeded | failed | stopped
     session_id: str | None = None
     resumed_from: str | None = None  # --resume 로 이어 간 세션
     pid: int | None = None
@@ -96,7 +96,9 @@ class Run(SQLModel, table=True):
     ended_at: datetime | None = _ts(default=None)
     exit_code: int | None = None
     error: str | None = None
-    stop_reason: str | None = None  # budget | timeout | stopped | error | restart (성공이면 None)
+    stop_reason: str | None = None  # budget | timeout | stopped | error | restart | usage_limit (성공이면 None)
+    # 대기 중인 실행을 이 시각 전에는 시작하지 않는다 (사용 한도가 초기화된 뒤 자동으로 이어 가는 실행)
+    not_before: datetime | None = _ts(default=None)
     max_budget_usd: float | None = None  # 이 실행에 적용한 한도
     max_minutes: int | None = None
     model: str | None = None
@@ -189,3 +191,13 @@ class PriceRule(SQLModel, table=True):
     price_per_unit: float  # USD / 1 단위
     valid_from: datetime = _ts()
     note: str | None = None
+
+
+class AppSetting(SQLModel, table=True):
+    """화면에서 바꾸는 앱 설정 (키·값). 바꾸면 다시 시작하지 않아도 바로 적용된다."""
+
+    __tablename__ = "app_setting"
+
+    key: str = Field(primary_key=True)
+    value: str | None = None
+    updated_at: datetime = _ts()
