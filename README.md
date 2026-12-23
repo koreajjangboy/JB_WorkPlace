@@ -166,6 +166,8 @@ cd frontend; npm run dev
 | `DATABASE_URL` | — | PostgreSQL 접속 주소 |
 | `SCAN_ROOTS` | `C:\dev` | 프로젝트를 찾을 폴더. 쉼표로 여러 개 |
 | `CLAUDE_PROJECTS_DIR` | `~\.claude\projects` | Claude Code 세션 기록 폴더 |
+| `CLAUDE_EXTRA_PROJECTS_DIRS` | (없음) | 함께 집계할 다른 세션 기록 폴더. 쉼표로 여러 개. 같은 세션이 두 폴더에 있으면 합쳐서 한 번만 셈 |
+| `SCAN_INTERVAL_MINUTES` | `10` | 자동 스캔 간격(분). 0이면 서버를 시작할 때만 |
 | `FRONTEND_ORIGIN` | `http://localhost:5173` | CORS 허용 주소 |
 | `CLAUDE_EXE` | (자동 탐색) | claude 실행 파일 경로. 비우면 npm 전역 설치 위치와 PATH에서 `claude.exe`를 찾음 |
 | `RUNNER_TOOLS` | `Read,Edit,Write,Glob,Grep,Bash` | 실행에 노출할 도구 |

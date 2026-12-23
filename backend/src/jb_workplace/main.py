@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -19,11 +20,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger(__name__)
 
 
-def _scan_in_background() -> None:
-    try:
-        run_scan()
-    except Exception:  # 시작 스캔이 실패해도 서버는 뜨게 한다.
-        log.exception("시작 스캔 실패")
+def _scan_forever() -> None:
+    """시작할 때 한 번, 그 뒤로는 정해진 간격으로 스캔한다. 한 번 실패해도 다음 스캔은 계속한다."""
+    while True:
+        try:
+            run_scan()
+        except Exception:
+            log.exception("자동 스캔 실패")
+        minutes = get_settings().scan_interval_minutes
+        if minutes <= 0:
+            return
+        time.sleep(minutes * 60)
 
 
 @asynccontextmanager
@@ -32,7 +39,7 @@ async def lifespan(app: FastAPI):
         recover_orphans()
     except Exception:
         log.exception("중단된 실행 정리 실패")
-    threading.Thread(target=_scan_in_background, daemon=True).start()
+    threading.Thread(target=_scan_forever, daemon=True).start()
     from .takeout import watch_forever
 
     threading.Thread(target=watch_forever, daemon=True).start()  # Gemini 앱 Takeout 폴더 확인
