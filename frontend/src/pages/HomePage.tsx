@@ -18,8 +18,9 @@ export default function HomePage() {
       Promise.all([
         api.projects(),
         api.sessions({ limit: 10 }),
-        taskApi.list({ status: "running,review,failed" }),
+        taskApi.list({ status: "queued,running,review,failed" }),
         taskApi.rateLimit(),
+        taskApi.runner(),
       ]),
     [],
   );
@@ -29,8 +30,9 @@ export default function HomePage() {
   if (error) return <ErrorBox message={error} />;
   if (!data) return null;
 
-  const [projects, sessions, activeTasks, rateLimit] = data;
+  const [projects, sessions, activeTasks, rateLimit, runner] = data;
   const runningCount = activeTasks.filter((t) => t.status === "running").length;
+  const queuedCount = activeTasks.filter((t) => t.status === "queued").length;
   const reviewCount = activeTasks.filter((t) => t.status === "review").length;
   const activeProjects = projects.filter((p) => p.session_count > 0).slice(0, 6);
   const dirtyTotal = projects.reduce((sum, p) => sum + p.dirty_files, 0);
@@ -67,7 +69,10 @@ export default function HomePage() {
           value={`${runningCount} / ${reviewCount}`}
           hint={
             <Link to="/tasks" className="hover:underline">
-              작업 보드 보기
+              {runner.paused_until
+                ? `사용 한도 · ${new Date(runner.paused_until).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" })} 이후 자동 재개 · `
+                : ""}
+              {queuedCount > 0 ? `대기 ${queuedCount}개 · ` : ""}작업 보드 보기
             </Link>
           }
         />

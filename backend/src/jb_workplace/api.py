@@ -211,8 +211,8 @@ def get_transcript(
         raise HTTPException(404, "세션을 찾을 수 없습니다")
     path = Path(row.file_path)
     # 색인에 있는 경로라도 세션 기록 폴더 밖이면 읽지 않는다.
-    base = get_settings().claude_projects_dir.resolve()
-    if base not in path.resolve().parents or not path.is_file():
+    bases = [d.resolve() for d in get_settings().claude_projects_dirs]
+    if not any(b in path.resolve().parents for b in bases) or not path.is_file():
         raise HTTPException(404, "세션 기록 파일이 없습니다")
     entries = read_transcript(path)
     return {"total": len(entries), "offset": offset, "entries": entries[offset : offset + limit]}

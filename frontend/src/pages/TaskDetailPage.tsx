@@ -108,12 +108,13 @@ function RunView({ run, index, onChange }: { run: Run; index: number; onChange: 
   const [stopping, setStopping] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
   const isRunning = live.status === "running";
+  const isQueued = live.status === "queued";
 
   useEffect(() => setLive(run), [run]);
 
   useEffect(() => {
     setEvents([]);
-    if (run.status !== "running") {
+    if (run.status !== "running" && run.status !== "queued") {
       taskApi.events(run.id).then(setEvents).catch((e: Error) => setError(e.message));
       return;
     }
@@ -122,7 +123,12 @@ function RunView({ run, index, onChange }: { run: Run; index: number; onChange: 
       const ev = JSON.parse((msg as MessageEvent).data) as RunEvent;
       setEvents((prev) => (prev.some((p) => p.seq === ev.seq) ? prev : [...prev, ev]));
     });
-    source.addEventListener("run", (msg) => setLive(JSON.parse((msg as MessageEvent).data) as Run));
+    source.addEventListener("run", (msg) => {
+      const next = JSON.parse((msg as MessageEvent).data) as Run;
+      setLive(next);
+      // 대기하던 실행이 시작되면 작업 상태(대기 중 → 실행 중)도 다시 읽는다.
+      if (run.status === "queued" && next.status !== "queued") onChange();
+    });
     source.addEventListener("end", () => {
       source.close();
       onChange();
@@ -145,6 +151,7 @@ function RunView({ run, index, onChange }: { run: Run; index: number; onChange: 
     setStopping(true);
     try {
       await taskApi.stop(run.id);
+      if (isQueued) onChange();
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -158,13 +165,13 @@ function RunView({ run, index, onChange }: { run: Run; index: number; onChange: 
         <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">실행 #{index + 1}</span>
         <StatusBadge status={live.status} />
         <span>{dateTime(live.started_at)}</span>
-        <span>· {isRunning ? <Elapsed since={live.started_at} /> : duration(live.started_at, live.ended_at)}</span>
+        <span>· {isQueued ? (live.not_before ? `사용 한도가 초기화되면 ${new Date(live.not_before).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}에 자동으로 이어 갑니다` : "앞 실행이 끝나면 자동으로 시작합니다") : isRunning ? <Elapsed since={live.started_at} /> : duration(live.started_at, live.ended_at)}</span>
         {live.cost_usd != null && <span>· {usd(live.cost_usd)}</span>}
         {live.output_tokens > 0 && <span>· 출력 {tokens(live.output_tokens)} 토큰</span>}
         {live.resumed_from && <Badge>이전 세션 이어서</Badge>}
-        {isRunning && (
+        {(isRunning || isQueued) && (
           <Button variant="danger" className="ml-auto" onClick={stop} disabled={stopping}>
-            {stopping ? "중단하는 중…" : "중단"}
+            {stopping ? "취소하는 중…" : isQueued ? "대기 취소" : "중단"}
           </Button>
         )}
       </div>
@@ -238,11 +245,12 @@ export default function TaskDetailPage() {
   if (error) return <ErrorBox message={error} />;
   if (!task) return null;
 
-  const running = task.status === "running";
+  // 대기 중인 작업도 실행 중처럼 다룬다 (추가 지시·커밋·되돌리기 잠금).
+  const running = task.status === "running" || task.status === "queued";
   const neverRun = task.runs.length === 0;
   const lastRun = task.runs[task.runs.length - 1];
   const canContinue =
-    !running && !!task.session_id && !!lastRun && ["budget", "timeout", "restart"].includes(lastRun.stop_reason ?? "");
+    !running && !!task.session_id && !!lastRun && ["budget", "timeout", "restart", "usage_limit"].includes(lastRun.stop_reason ?? "");
 
   async function run(prompt?: string) {
     setBusy(true);
@@ -301,7 +309,7 @@ export default function TaskDetailPage() {
         <div className="mt-1 flex flex-wrap items-center gap-2">
           <StatusBadge status={task.status} />
           <h1 className="text-lg font-semibold">{task.title}</h1>
-          {!running && (
+          {task.status !== "running" && (
             <Button variant="danger" className="ml-auto" onClick={remove}>
               삭제
             </Button>
@@ -377,7 +385,9 @@ export default function TaskDetailPage() {
               ? `비용 한도($${lastRun.max_budget_usd})에 도달해 멈췄습니다`
               : lastRun.stop_reason === "timeout"
                 ? `시간 한도(${lastRun.max_minutes}분)를 넘어 멈췄습니다`
-                : "서버가 다시 시작되어 멈췄습니다"}
+                : lastRun.stop_reason === "usage_limit"
+                  ? "Claude 사용 한도에 도달해 멈췄습니다 (자동으로 이어 가는 횟수를 다 썼거나 꺼져 있습니다)"
+                  : "서버가 다시 시작되어 멈췄습니다"}
           </div>
           <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">
             지금까지 바뀐 파일은 그대로 있고, 같은 Claude 세션을 이어서 실행합니다. 한도가 부족했다면 위의 "실행 한도"를 먼저 바꾸세요.

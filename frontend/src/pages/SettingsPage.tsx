@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { Badge, Button, Card, Empty, ErrorBox, Loading } from "../components";
 import { relativeTime } from "../format";
 import { useAsync } from "../useAsync";
+import ClaudeAccountCard from "./ClaudeAccountCard";
 import { UNIT_LABEL, billingApi, openaiApi, runwayApi, serviceApi, takeoutApi, type BillingStatus, type CatalogItem, type OpenAIStatus, type RunwayStatus, type ServiceStatus, type TakeoutImport } from "../usage";
 
 const KINDS: [string, string][] = [
@@ -665,6 +666,8 @@ export default function SettingsPage() {
           {scanning ? "프로젝트 코드 확인 중…" : "프로젝트 코드 다시 확인"}
         </Button>
       </div>
+
+      <ClaudeAccountCard />
 
       <Card>
         <p className="text-xs text-zinc-600 dark:text-zinc-400">

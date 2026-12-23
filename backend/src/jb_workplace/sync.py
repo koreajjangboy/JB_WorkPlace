@@ -19,6 +19,7 @@ from .usage import sync_claude_usage
 log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _changed_sessions: set[str] = set()
+_copy_mtimes: dict[str, float] = {}  # 다른 기록 폴더에 있는 같은 세션의 사본: 마지막으로 센 수정 시각
 
 
 @dataclass
@@ -107,7 +108,7 @@ def _sync_projects(db: Session) -> list[Project]:
 
 def _sync_sessions(db: Session, projects: list[Project]) -> tuple[int, int, int]:
     settings = get_settings()
-    files = list_session_files(settings.claude_projects_dir)
+    files = [f for d in settings.claude_projects_dirs for f in list_session_files(d)]
     stored = {s.file_path: s for s in db.exec(select(ClaudeSession)).all()}
     seen_files: set[str] = set()
     updated = 0
@@ -122,6 +123,10 @@ def _sync_sessions(db: Session, projects: list[Project]) -> tuple[int, int, int]
             # 같은 세션이 폴더를 옮겨 두 파일로 남은 경우, 이미 색인된 파일 하나만 계속 쓴다.
             other = db.get(ClaudeSession, path.stem)
             if other and other.file_path != key and Path(other.file_path).exists():
+                # 사용량은 두 파일을 합쳐서 세므로, 이쪽 파일이 바뀌어도 다시 센다.
+                if _copy_mtimes.get(key) != mtime:
+                    _copy_mtimes[key] = mtime
+                    _changed_sessions.add(other.id)
                 continue
         if row is None or row.file_mtime != mtime:
             try:

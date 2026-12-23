@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import delete, func
 from sqlmodel import Session, select
 
+from .config import get_settings
 from .models import ClaudeSession, PriceRule, Project, Provider, UsageRecord
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,16 @@ def get_or_create_provider(db: Session, name: str, kind: str = "text", display_n
 # ---------------------------------------------------------------- Claude 세션 기록 → 사용량
 
 
+def _session_copies(main: Path) -> list[Path]:
+    """같은 세션의 기록 파일들. 계정을 나눠 쓰면 여러 기록 폴더에 같은 세션이 서로 다른 길이로 남을 수 있다."""
+    dirs = get_settings().claude_projects_dirs
+    base = next((d for d in dirs if d in main.parents), None)
+    if base is None:
+        return [main]
+    rel = main.relative_to(base)
+    return [main, *(d / rel for d in dirs if d != base and (d / rel).is_file())]
+
+
 def _session_files(main: Path) -> list[Path]:
     """세션 본 기록 + 그 세션의 하위 에이전트 기록 (<세션>/subagents/*.jsonl)."""
     files = [main]
@@ -73,8 +84,9 @@ def _session_files(main: Path) -> list[Path]:
 def claude_buckets(main: Path) -> dict[tuple[str, str], dict[str, int]]:
     """{(날짜 YYYY-MM-DD, 모델): 토큰 합계}. 같은 응답이 여러 줄로 나뉘어 기록되므로 응답 id로 한 번만 센다."""
     buckets: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for path in _session_files(main):
-        seen: set[str] = set()
+    seen_by_name: dict[str, set[str]] = defaultdict(set)  # 이름이 같은 파일은 같은 기록의 사본
+    for path in (f for copy in _session_copies(main) for f in _session_files(copy)):
+        seen = seen_by_name[path.name]
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -115,16 +127,28 @@ def claude_buckets(main: Path) -> dict[tuple[str, str], dict[str, int]]:
 
 
 def sync_session_usage(db: Session, session: ClaudeSession, provider: Provider) -> int:
-    """한 세션의 사용량 기록을 지우고 다시 만든다. 만든 기록 수를 돌려준다."""
-    db.exec(delete(UsageRecord).where(UsageRecord.source_ref.like(f"session:{session.id}:%")))
-    buckets = claude_buckets(Path(session.file_path))
-    for (day, model), t in buckets.items():
+    """한 세션의 사용량 기록을 다시 만든다. 만든 기록 수를 돌려준다.
+
+    기록 파일은 뒤에 덧붙기만 하므로 합계가 줄었다면 파일(사본)이 지워진 것이다. 그때는 전에 센 값을 남긴다.
+    """
+    old = {
+        r.source_ref: r
+        for r in db.exec(select(UsageRecord).where(UsageRecord.source_ref.like(f"session:{session.id}:%"))).all()
+    }
+    count = 0
+    for (day, model), t in claude_buckets(Path(session.file_path)).items():
         stamp = (
             datetime.fromtimestamp(t["last_ts"], tz=UTC)
             if t.get("last_ts")
             else datetime.combine(datetime.fromisoformat(day).date(), time(12)).astimezone()
         )
         total = t["input_tokens"] + t["output_tokens"] + t["cache_write_tokens"] + t["cache_read_tokens"]
+        prev = old.get(f"session:{session.id}:{day}:{model}")
+        if prev is not None:
+            if prev.quantity > total:
+                continue
+            db.exec(delete(UsageRecord).where(UsageRecord.id == prev.id))
+        count += 1
         db.add(UsageRecord(
             provider_id=provider.id,
             model=model,
@@ -141,7 +165,7 @@ def sync_session_usage(db: Session, session: ClaudeSession, provider: Provider) 
             source_ref=f"session:{session.id}:{day}:{model}",
             meta={"session_id": session.id, "messages": t["messages"], "title": session.title},
         ))
-    return len(buckets)
+    return count
 
 
 def sync_claude_usage(db: Session, changed_ids: set[str]) -> int:

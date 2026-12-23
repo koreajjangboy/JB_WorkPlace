@@ -20,6 +20,11 @@ class Settings(BaseSettings):
 
     # Claude Code 세션 기록 폴더
     claude_projects_dir: Path = Path.home() / ".claude" / "projects"
+    # 함께 읽을 다른 기록 폴더 (CLAUDE_CONFIG_DIR로 계정을 나눠 쓴 경우). 쉼표로 여러 개 지정.
+    claude_extra_projects_dirs: str = ""
+    # 프로젝트와 세션 기록을 이 간격으로 자동으로 다시 스캔한다 (분, 0이면 시작할 때만).
+    # VS Code나 터미널에서 쓴 Claude 사용량은 이 스캔으로만 집계된다.
+    scan_interval_minutes: int = 10
 
     # 프론트엔드 개발 서버 주소 (CORS 허용)
     frontend_origin: str = "http://localhost:5173"
@@ -46,6 +51,10 @@ class Settings(BaseSettings):
     runner_max_minutes: int = 30
     runner_max_budget_usd: float = 2.0  # 실행 1회당 비용 상한 (--max-budget-usd)
     runner_model: str = ""  # 비워 두면 Claude Code 기본 모델
+    # 구독 사용 한도에 걸려 멈추면, 한도가 초기화된 뒤 같은 세션으로 자동으로 이어 간다.
+    # 그동안 대기열의 다른 실행도 시작하지 않는다 (시작해도 바로 실패하므로).
+    runner_resume_after_limit: bool = True
+    runner_limit_resume_max: int = 3  # 한 작업이 연달아 자동으로 이어 갈 수 있는 횟수
     # 커밋 메시지 초안을 쓸 때 쓰는 모델과 비용 상한 (읽기만 하는 짧은 실행)
     commit_message_model: str = "sonnet"
     commit_message_budget_usd: float = 0.5
@@ -117,6 +126,12 @@ class Settings(BaseSettings):
     @property
     def takeout_dir_paths(self) -> list[Path]:
         return [Path(p.strip()) for p in self.takeout_dirs.split(",") if p.strip()]
+
+    @property
+    def claude_projects_dirs(self) -> list[Path]:
+        """세션 기록 폴더 전체. 기본 폴더가 항상 먼저다."""
+        extra = [Path(p.strip()) for p in self.claude_extra_projects_dirs.split(",") if p.strip()]
+        return list(dict.fromkeys([self.claude_projects_dir, *extra]))
 
     @property
     def scan_root_paths(self) -> list[Path]:
